@@ -1,0 +1,182 @@
+import asyncio
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Literal
+
+from pydantic import ValidationError
+
+from mini_agent.providers.base import BaseProvider, NonRetryableProviderError
+from mini_agent.schema.events import MessageDone, TextDelta, ToolCallDelta, ToolCallReady
+from mini_agent.schema.message import (
+    ContentBlock,
+    Message,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+)
+from mini_agent.tools.base import ToolError, ToolRegistry
+
+DEFAULT_MAX_STEPS = 30
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    status: Literal["complete", "max_steps"]
+    text: str
+
+
+@dataclass
+class _ToolCallBuffer:
+    call_id: str | None = None
+    name: str | None = None
+    arguments: list[str] = field(default_factory=list)
+
+    def append(self, event: ToolCallDelta) -> None:
+        if event.call_id is not None:
+            self.call_id = event.call_id
+        if event.name is not None:
+            self.name = event.name
+        self.arguments.append(event.arguments_delta)
+
+    def build(self) -> ToolUseBlock:
+        if not self.call_id or not self.name:
+            raise NonRetryableProviderError("A streamed tool call is missing its ID or name.")
+        return ToolUseBlock(
+            call_id=self.call_id,
+            name=self.name,
+            raw_arguments="".join(self.arguments),
+        )
+
+
+class AgentRunner:
+    def __init__(
+        self,
+        provider: BaseProvider,
+        registry: ToolRegistry | None = None,
+        *,
+        max_steps: int = DEFAULT_MAX_STEPS,
+    ) -> None:
+        if max_steps < 1:
+            raise ValueError("max_steps must be at least 1.")
+        self.provider = provider
+        self.registry = registry if registry is not None else ToolRegistry()
+        self.max_steps = max_steps
+        self.history: list[Message] = []
+
+    async def run_turn(
+        self,
+        prompt: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        on_text: Callable[[str], None] | None = None,
+    ) -> TurnResult:
+        event = cancel_event if cancel_event is not None else asyncio.Event()
+        self.history.append(Message(role="user", blocks=[TextBlock(text=prompt)]))
+
+        for _ in range(self.max_steps):
+            messages = await self.prepare_history()
+            assistant = await self._stream_response(messages, event, on_text)
+            calls = assistant.tool_calls
+            if not calls:
+                self.history.append(assistant)
+                return self.finish_turn(assistant)
+
+            results: list[ContentBlock] = [await self.execute_call(call) for call in calls]
+            # Publish the group in one operation so history has no unpaired calls.
+            self.history.extend((assistant, Message(role="user", blocks=results)))
+
+        return self.finish_turn(None)
+
+    async def prepare_history(self) -> Sequence[Message]:
+        """Pre-LLM hook for preparing the next request's conversation history."""
+        return tuple(self.history)
+
+    async def execute_call(self, call: ToolUseBlock) -> ToolResultBlock:
+        """Pre-tool entry point for validation and execution."""
+        tool = self.registry.get(call.name)
+        try:
+            if tool is None:
+                raise ToolError(f"Unknown tool: {call.name}")
+            arguments = tool.args_model.model_validate_json(call.raw_arguments)
+            call.parsed_args = arguments.model_dump(mode="json")
+            content = await tool.run(arguments)
+        except ValidationError as error:
+            details = "\n".join(
+                f"{'.'.join(map(str, issue['loc'])) or 'arguments'}: {issue['msg']}"
+                for issue in error.errors(include_input=False, include_url=False)
+            )
+            return ToolResultBlock(
+                call_id=call.call_id,
+                name=call.name,
+                content=details,
+                is_error=True,
+                status="error",
+            )
+        except ToolError as error:
+            return ToolResultBlock(
+                call_id=call.call_id,
+                name=call.name,
+                content=str(error),
+                is_error=True,
+                status="error",
+            )
+        return ToolResultBlock(call_id=call.call_id, name=call.name, content=content)
+
+    def finish_turn(self, assistant: Message | None) -> TurnResult:
+        """Post-turn hook for reporting the outcome to the caller."""
+        if assistant is not None:
+            return TurnResult(status="complete", text=assistant.text)
+        return TurnResult(
+            status="max_steps",
+            text=f"Stopped after reaching the maximum of {self.max_steps} model steps.",
+        )
+
+    async def _stream_response(
+        self,
+        messages: Sequence[Message],
+        cancel_event: asyncio.Event,
+        on_text: Callable[[str], None] | None,
+    ) -> Message:
+        text_fragments: list[str] = []
+        pending: dict[int, _ToolCallBuffer] = {}
+        ready: dict[int, ToolUseBlock] = {}
+        done: MessageDone | None = None
+
+        async for event in self.provider.stream(messages, self.registry.specs(), cancel_event):
+            if done is not None:
+                raise NonRetryableProviderError("The provider emitted events after MessageDone.")
+            if isinstance(event, TextDelta):
+                text_fragments.append(event.text)
+                if on_text is not None:
+                    on_text(event.text)
+            elif isinstance(event, ToolCallDelta):
+                if event.index not in pending:
+                    pending[event.index] = _ToolCallBuffer()
+                pending[event.index].append(event)
+            elif isinstance(event, ToolCallReady):
+                ready[event.index] = event.call.model_copy(deep=True)
+            elif isinstance(event, MessageDone):
+                done = event
+
+        if done is None:
+            raise NonRetryableProviderError("The model stream ended before MessageDone.")
+
+        for index, buffer in pending.items():
+            if index not in ready:
+                ready[index] = buffer.build()
+        if len({call.call_id for call in ready.values()}) != len(ready):
+            raise NonRetryableProviderError("The model response contains duplicate tool call IDs.")
+
+        blocks: list[ContentBlock] = []
+        text = "".join(text_fragments)
+        if text:
+            blocks.append(TextBlock(text=text))
+        blocks.extend(ready[index] for index in sorted(ready))
+        if not blocks:
+            raise NonRetryableProviderError("The model response contained no text or tool calls.")
+        return Message(
+            role="assistant",
+            blocks=blocks,
+            finish_reason=done.finish_reason,
+            usage=done.usage,
+        )
