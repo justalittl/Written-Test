@@ -70,5 +70,5 @@ class Message(BaseModel):
         return [block for block in self.blocks if isinstance(block, ToolResultBlock)]
 
 
-# A text message, or an assistant tool-call message with its complete results message.
+# A text message, a text exchange, or an assistant call with its complete results.
 AtomicUnit = tuple[Message] | tuple[Message, Message]

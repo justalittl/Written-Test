@@ -1,13 +1,7 @@
 import codecs
-from dataclasses import dataclass
+from dataclasses import replace
 
-from mini_agent.tools.base import ToolOutput
-
-
-@dataclass(frozen=True)
-class OutputLimits:
-    lines: int = 200
-    bytes: int = 12 * 1024
+from mini_agent.tools.base import OutputLimits, ToolOutput
 
 
 def _bounded_prefix(chunk: bytes | bytearray, limits: OutputLimits) -> bytes | bytearray:
@@ -65,4 +59,15 @@ class OutputBuffer:
             total_lines = self._total_newlines + int(self._last_byte not in (b"", b"\n"))
             note = f"[输出已截断，共 {total_lines} 行，{retry_hint}]"
             content = content.rstrip("\n") + "\n" + note if content else note
-        return ToolOutput(content=content, truncated=truncated)
+        return ToolOutput(content=content, truncated=truncated, source_limits=limits or self.limits)
+
+
+def truncate_tool_output(output: ToolOutput, limits: OutputLimits) -> ToolOutput:
+    source = output.source_limits
+    if source is not None and source.lines <= limits.lines and source.bytes <= limits.bytes:
+        return output
+    buffer = OutputBuffer(limits)
+    buffer.append(output.content.encode("utf-8", errors="replace"))
+    if not buffer.truncated:
+        return output
+    return replace(buffer.render(), is_error=output.is_error)

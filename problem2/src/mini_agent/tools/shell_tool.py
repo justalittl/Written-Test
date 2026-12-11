@@ -96,4 +96,5 @@ class RunShellTool(ConfirmedTool[RunShellArguments]):
             content=json.dumps(result, ensure_ascii=False),
             is_error=timed_out or process.returncode != 0,
             truncated=captured_stdout.truncated or captured_stderr.truncated,
+            source_limits=self.limits,
         )

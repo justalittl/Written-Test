@@ -7,6 +7,8 @@ from pydantic import AnyHttpUrl, Field, SecretStr, ValidationError, model_valida
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 from mini_agent.agent.loop import DEFAULT_MAX_STEPS
+from mini_agent.context.compactor import DEFAULT_CONTEXT_WINDOW
+from mini_agent.tools.base import OutputLimits
 
 
 class ConfigError(Exception):
@@ -23,13 +25,13 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = None
     base_url: AnyHttpUrl | None = None
     max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
-    context_window: int = Field(default=128_000, ge=1)
+    context_window: int = Field(default=DEFAULT_CONTEXT_WINDOW, ge=1)
     max_output_tokens: int = Field(default=4096, ge=1)
     openai_include_usage: bool = True
     timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
     max_retries: int = Field(default=3, ge=0)
-    max_tool_output_lines: int = Field(default=200, ge=1)
-    max_tool_output_bytes: int = Field(default=12 * 1024, ge=1)
+    max_tool_output_lines: int = Field(default=OutputLimits.lines, ge=1)
+    max_tool_output_bytes: int = Field(default=OutputLimits.bytes, ge=1)
     log_path: Path = Path("logs/mini-agent.jsonl")
 
     @classmethod

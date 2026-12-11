@@ -23,10 +23,17 @@ class ToolArguments(BaseModel):
 
 
 @dataclass(frozen=True)
+class OutputLimits:
+    lines: int = 200
+    bytes: int = 12 * 1024
+
+
+@dataclass(frozen=True)
 class ToolOutput:
     content: str
     is_error: bool = False
     truncated: bool = False
+    source_limits: OutputLimits | None = None
 
 
 @dataclass(frozen=True)

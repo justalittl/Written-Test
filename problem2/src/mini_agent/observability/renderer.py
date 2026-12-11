@@ -5,7 +5,7 @@ from rich.console import Console
 from rich.text import Text
 
 from mini_agent.observability.logger import SecretMasker
-from mini_agent.schema.message import Message, ToolResultBlock, ToolUseBlock
+from mini_agent.schema.message import Message, TokenUsage, ToolResultBlock, ToolUseBlock
 
 
 def _visible(text: str) -> str:
@@ -51,13 +51,17 @@ class TerminalRenderer:
         self.finish_text()
         self.console.print(Text(_visible(self.masker.mask(preview))), soft_wrap=True)
 
-    def usage(self, messages: Sequence[Message], *, failed: bool = False) -> None:
-        assistant = [message for message in messages if message.role == "assistant"]
-        usage = [message.usage for message in assistant if message.usage is not None]
+    def usage(
+        self, messages: Sequence[Message], *, failed: bool = False,
+        summary_usage: Sequence[TokenUsage | None] = (),
+    ) -> None:
+        reported = [message.usage for message in messages if message.role == "assistant"]
+        reported.extend(summary_usage)
+        usage = [item for item in reported if item is not None]
         if not usage:
             self.status("Tokens  input unavailable  output unavailable")
             return
-        partial = " (partial)" if failed or len(usage) != len(assistant) else ""
+        partial = " (partial)" if failed or len(usage) != len(reported) else ""
         input_tokens = sum(item.input_tokens for item in usage)
         output_tokens = sum(item.output_tokens for item in usage)
         self.status(f"Tokens  input {input_tokens}  output {output_tokens}{partial}")

@@ -80,7 +80,7 @@ async def repl(runner: AgentRunner, renderer: TerminalRenderer) -> None:
             renderer.finish_text()
             if result.status == "max_steps":
                 renderer.status(result.text)
-        renderer.usage(runner.history[start:], failed=failed)
+        renderer.usage(runner.history[start:], failed=failed, summary_usage=runner.summary_usage)
 
 
 async def run_session(settings: Settings, max_steps: int | None, sandbox: WorkspaceSandbox, yes: bool) -> None:
@@ -117,6 +117,8 @@ async def run_session(settings: Settings, max_steps: int | None, sandbox: Worksp
             RetryingProvider(logged, RetryPolicy(max_retries=settings.max_retries)),
             registry,
             max_steps=max_steps if max_steps is not None else settings.max_steps,
+            context_window=settings.context_window,
+            output_limits=limits,
             confirm=confirm,
         )
         name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic"}[settings.provider]

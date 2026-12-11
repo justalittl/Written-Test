@@ -5,16 +5,19 @@ from typing import Literal
 
 from pydantic import ValidationError
 
+from mini_agent.context.compactor import DEFAULT_CONTEXT_WINDOW, ContextManager
 from mini_agent.providers.base import BaseProvider, NonRetryableProviderError, ToolCallBuffer
 from mini_agent.schema.events import MessageDone, TextDelta, ToolCallDelta, ToolCallReady
 from mini_agent.schema.message import (
     ContentBlock,
     Message,
     TextBlock,
+    TokenUsage,
     ToolResultBlock,
     ToolUseBlock,
 )
-from mini_agent.tools.base import ConfirmedTool, ToolError, ToolOutput, ToolRegistry
+from mini_agent.tools.base import ConfirmedTool, OutputLimits, ToolError, ToolOutput, ToolRegistry
+from mini_agent.tools.output import truncate_tool_output
 
 DEFAULT_MAX_STEPS = 30
 
@@ -32,6 +35,8 @@ class AgentRunner:
         registry: ToolRegistry | None = None,
         *,
         max_steps: int = DEFAULT_MAX_STEPS,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+        output_limits: OutputLimits = OutputLimits(),
         confirm: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         if max_steps < 1:
@@ -39,8 +44,11 @@ class AgentRunner:
         self.provider = provider
         self.registry = registry if registry is not None else ToolRegistry()
         self.max_steps = max_steps
+        self.context = ContextManager(context_window)
+        self.output_limits = output_limits
         self.confirm = confirm
         self.history: list[Message] = []
+        self.summary_usage: list[TokenUsage | None] = []
 
     async def run_turn(
         self,
@@ -52,10 +60,11 @@ class AgentRunner:
         on_tool_result: Callable[[ToolResultBlock], None] | None = None,
     ) -> TurnResult:
         event = cancel_event if cancel_event is not None else asyncio.Event()
+        self.summary_usage.clear()
         self.history.append(Message(role="user", blocks=[TextBlock(text=prompt)]))
 
         for _ in range(self.max_steps):
-            messages = await self.prepare_history()
+            messages = await self.prepare_history(event)
             assistant = await self._stream_response(messages, event, on_text)
             calls = assistant.tool_calls
             if not calls:
@@ -75,9 +84,12 @@ class AgentRunner:
 
         return self.finish_turn(None)
 
-    async def prepare_history(self) -> Sequence[Message]:
+    async def prepare_history(self, cancel_event: asyncio.Event | None = None) -> Sequence[Message]:
         """Pre-LLM hook for preparing the next request's conversation history."""
-        return tuple(self.history)
+        event = cancel_event if cancel_event is not None else asyncio.Event()
+        context = await self.context.prepare(self.history, self.provider, self.registry.specs(), event)
+        self.summary_usage.extend(context.summary_usage)
+        return context.messages
 
     async def execute_call(self, call: ToolUseBlock) -> ToolResultBlock:
         """Pre-tool entry point for validation and execution."""
@@ -105,23 +117,12 @@ class AgentRunner:
                 f"{'.'.join(map(str, issue['loc'])) or 'arguments'}: {issue['msg']}"
                 for issue in error.errors(include_input=False, include_url=False)
             )
-            return ToolResultBlock(
-                call_id=call.call_id,
-                name=call.name,
-                content=details,
-                is_error=True,
-                status="error",
-            )
+            output = ToolOutput(content=details, is_error=True)
         except (ToolError, OSError, UnicodeError) as error:
-            return ToolResultBlock(
-                call_id=call.call_id,
-                name=call.name,
-                content=str(error),
-                is_error=True,
-                status="error",
-            )
+            output = ToolOutput(content=str(error), is_error=True)
         if isinstance(output, str):
             output = ToolOutput(content=output)
+        output = truncate_tool_output(output, self.output_limits)
         return ToolResultBlock(
             call_id=call.call_id,
             name=call.name,
