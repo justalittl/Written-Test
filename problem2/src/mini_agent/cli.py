@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from itertools import repeat
@@ -11,7 +12,9 @@ import openai
 import typer
 
 from mini_agent.agent.loop import AgentRunner
-from mini_agent.config import ConfigError, Settings, load_settings
+from mini_agent.config import (
+    ConfigError, Settings, load_settings, mask_key_preview, needs_deepseek_setup, save_deepseek_env,
+)
 from mini_agent.observability.logger import JsonlLogger, LoggedProvider, SecretMasker
 from mini_agent.observability.renderer import TerminalRenderer
 from mini_agent.providers.anthropic_provider import AnthropicProvider
@@ -42,7 +45,7 @@ async def open_provider(settings: Settings) -> AsyncIterator[BaseProvider]:
     assert settings.api_key is not None and settings.model is not None
     api_key = settings.api_key.get_secret_value()
     base_url = str(settings.base_url) if settings.base_url else None
-    if settings.provider == "openai":
+    if settings.provider in ("openai", "deepseek"):
         async with openai.AsyncOpenAI(
             api_key=api_key, base_url=base_url, timeout=settings.timeout, max_retries=0,
         ) as client:
@@ -54,7 +57,7 @@ async def open_provider(settings: Settings) -> AsyncIterator[BaseProvider]:
             yield AnthropicProvider(client, settings.model, max_tokens=settings.max_output_tokens)
 
 
-async def repl(runner: AgentRunner, renderer: TerminalRenderer) -> None:
+async def repl(runner: AgentRunner, renderer: TerminalRenderer, *, provider_name: str = "mock") -> None:
     while True:
         try:
             prompt = (await asyncio.to_thread(input, "you> ")).strip()
@@ -76,6 +79,8 @@ async def repl(runner: AgentRunner, renderer: TerminalRenderer) -> None:
             failed = True
             renderer.finish_text()
             renderer.status(f"Error: {error}", style="red")
+            if provider_name == "deepseek" and "HTTP 401." in str(error):
+                renderer.status("运行 uv run mini-agent --setup-deepseek 重新输入 DeepSeek API Key。")
         else:
             renderer.finish_text()
             if result.status == "max_steps":
@@ -121,21 +126,38 @@ async def run_session(settings: Settings, max_steps: int | None, sandbox: Worksp
             output_limits=limits,
             confirm=confirm,
         )
-        name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic"}[settings.provider]
+        name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic", "deepseek": "DeepSeek"}[
+            settings.provider
+        ]
         renderer.status(f"{name} provider ready. Enter /exit to quit.")
-        await repl(runner, renderer)
+        await repl(runner, renderer, provider_name=settings.provider)
 
 
 @app.command()
 def run(
     max_steps: Annotated[int | None, typer.Option(min=1, help="Maximum model steps per turn.")] = None,
     config: Annotated[Path | None, typer.Option(help="Path to a JSON configuration file.")] = None,
+    setup_deepseek: Annotated[
+        bool, typer.Option("--setup-deepseek", help="Prompt for a DeepSeek API key and save it locally."),
+    ] = False,
+    env_file: Annotated[Path, typer.Option(help="Path to the local .env configuration file.")] = Path(".env"),
     workdir: Annotated[Path, typer.Option(help="Workspace directory for local tools.")] = Path("."),
     yes: Annotated[bool, typer.Option("--yes", help="Approve tool actions without prompting.")] = False,
 ) -> None:
     try:
-        settings = load_settings(config)
         sandbox = WorkspaceSandbox(workdir)
+        if setup_deepseek or (sys.stdin.isatty() and needs_deepseek_setup(config, env_file)):
+            try:
+                key = typer.prompt(
+                    "请输入 DeepSeek API Key（直接回车跳过并使用 Mock 模式）",
+                    hide_input=True, default="", show_default=False,
+                ).strip()
+            except (EOFError, KeyboardInterrupt, typer.Abort):
+                key = ""
+            if key:
+                save_deepseek_env(key, env_file)
+                typer.echo(f"已保存 DeepSeek API Key（{mask_key_preview(key)}）。.env 已在 .gitignore 中忽略，不会上传 Git。")
+        settings = load_settings(config, env_path=env_file)
     except (ConfigError, ToolError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
