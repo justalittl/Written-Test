@@ -40,7 +40,7 @@
 ### ADR-3：上下文溢出与压缩 —— **两级混合压缩 + 二级必留最新 3 轮对话（方案 A 强化版）**
 - **源头截断**：单次工具输出超过上限（默认如 200 行或 12KB，可配置）时自动截断，并附带明确提示：`[输出已截断，共 N 行，可使用 read_file 指定行号范围继续读取]`。
 - **两级压缩触发**：每次请求 LLM 前估算 token 数，超过上下文窗口阈值（默认 80%）时按以下两级执行：
-  1. **Level 1（轻量工具结果折叠，零额外 LLM 成本）**：优先折叠较早轮次中体积过大的 `ToolResultBlock` 正文（保留工具名、关键参数摘要、执行状态与截断提示），不破坏 `tool_use` / `tool_result` 配对。
+  1. **Level 1（轻量工具结果折叠，零额外 LLM 成本）**：优先折叠较早轮次中体积过大的 `ToolResultBlock` 正文（保留工具名、关键参数摘要、执行状态与截断提示），且**必须在折叠后的 `content` 文本中显式写入模型可见的压缩标记与重新读取提示**（`[<tool_name> <status> | compacted]` 与 `[Earlier tool output compacted; re-run tool if full content is needed]`），不能仅设置内部布尔字段 `compacted=True`（Provider 翻译时不透传内部元数据，否则模型会误以为原文只有折叠后的预览片段），同时不破坏 `tool_use` / `tool_result` 配对。
   2. **Level 2（调用 LLM 生成结构化摘要，强制保留最新 3 轮完整对话）**：
      - 若 Level 1 后仍超出阈值，按「用户对话轮次（User Turn，每轮包含该轮内全部完整的 `AtomicUnit`）」切分历史；
      - **硬性约束：二级压缩时必须无损保留最新的 3 轮完整对话**（若当前总轮数 $\le 3$，则不丢弃任何一轮，仅依赖 Level 1 折叠与安全兜底，绝不切碎最新 3 轮）；
@@ -262,7 +262,7 @@ problem2/
 - **实现要点**：
   1. 实现统一单工具输出截断器（含总行数统计与“可用行号范围继续读取”提示）。
   2. 实现 Token 估算器与两级压缩管道（严格落实 **ADR-3**）：
-     - 超 80% 窗口先做 Level 1 早期工具结果折叠；
+     - 超 80% 窗口先做 Level 1 早期工具结果折叠，并在 `content` 中显式注入模型可见的压缩告知（`| compacted` + `[Earlier tool output compacted; re-run tool if full content is needed]`），保证 OpenAI / Anthropic 两条协议的模型都能感知结果已被压缩；
      - 仍超限时做 Level 2 LLM 结构化摘要压缩（保留原始任务、已改文件、待办事项），并**强制保留最新的 3 轮完整对话**。
   3. 实现 `split_into_atomic_units()` 与 `sanitize_history()`，确保任何切分点都不会把 `tool_use` 与对应的 `tool_result` 分开，并满足 OpenAI / Anthropic 双协议合法性。
 - **验收标准**：`uv run pytest tests/test_context_compaction.py` 全绿，必须包含专项单测：**“预算截断点刚好落在包含多个 `tool_use`/`tool_result` 的工具调用组中间”**、**“二级压缩后最新 3 轮对话完好保留且关键信息留存”**、以及压缩结果同时通过 OpenAI 与 Anthropic 协议翻译校验。
@@ -320,5 +320,103 @@ problem2/
 - **建议 Commit**：`feat(polish): add /model hot-switch, edit_file encoding support, prompt-injection guard, and docs`
 
 ---
+
+## 5. 增量修改清单：DeepSeek `.env` 一键配置与双协议自动化测试
+
+> 本节为在现有实现基础上的专项优化清单，可直接交给 Codex 按文件逐项落实。
+
+### 5.1 目标与边界
+
+1. **DeepSeek 极简配置体验**：控制台提示用户输入 DeepSeek API Key，程序将其安全写入本地 `.env`（已被根目录 `.gitignore` 忽略，绝不上传 Git），自动补全 DeepSeek 默认模型与接口地址，用户只需填 1 个 Key 即可开用。
+2. **离线双协议契约测试（无 API Key 必跑）**：在 `uv run pytest` 中通过 `httpx.MockTransport` + 参数化测试，自动把 **OpenAI 协议** 与 **Anthropic 协议** 用同一套 Agent 剧本各测一遍。
+3. **单 Key 双协议真机联调测试（可选触发）**：利用 DeepSeek 官方同时兼容 OpenAI 端点（`https://api.deepseek.com/v1`）与 Anthropic 端点（`https://api.deepseek.com/anthropic`）的特性，用 `.env` 中的同一个 `DEEPSEEK_API_KEY` 同时实测两套协议；默认 `uv run pytest` 自动跳过，绝不影响无 Key 评审环境。
+4. **测试防污染隔离**：保证本地生成真实 `problem2/.env` 后，离线 `uv run pytest` 依然完全不受本地 `.env` 影响，100% 确定性通过。
+
+### 5.2 逐文件修改清单
+
+#### 1. `problem2/src/mini_agent/config.py`
+- **新增 DeepSeek Provider Preset**：
+  - 将 `Settings.provider` 扩展为 `Literal["mock", "openai", "anthropic", "deepseek"] = "mock"`。
+  - 当 `provider == "deepseek"` 时，在校验阶段自动补全未显式指定的默认值：
+    - `model`: 默认 `"deepseek-chat"`（允许用户通过环境变量/`.env` 覆盖，如 `"deepseek-reasoner"`）
+    - `base_url`: 默认 `"https://api.deepseek.com/v1"`（允许自定义覆盖）
+    - `api_key`: 支持从 `MINI_AGENT_API_KEY` 或 `DEEPSEEK_API_KEY` 读取（与现有 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` 逻辑一致）。
+- **新增 `.env` 安全读写辅助函数**：
+  - `save_deepseek_env(api_key: str, env_path: Path = Path(".env"), model: str | None = None) -> Path`：
+    - 严禁写入 `.env.example` 等模板文件；
+    - 对目标 `.env` 采用**按 Key 局部更新（upsert）**而非整文件覆写，保留用户已有的注释和其他环境变量；
+    - 写入/更新：`MINI_AGENT_PROVIDER=deepseek`、`MINI_AGENT_BASE_URL=https://api.deepseek.com/v1`、`DEEPSEEK_API_KEY=<stripped_key>`；若原 `.env` 中未指定 `MINI_AGENT_MODEL`（或显式传入 `model`）则写入 `MINI_AGENT_MODEL=deepseek-chat`；若原 `.env` 中存在冲突的 `MINI_AGENT_API_KEY` 则同步清理或更新，避免旧 Key 覆盖新 Key；
+    - 使用 `0o600` 权限 + 同目录临时文件 + `os.replace` 原子落盘（与 `logger.py` 安全标准一致）。
+  - `needs_deepseek_setup(config_path: Path | None, env_path: Path = Path(".env")) -> bool`：
+    - 当未传 `--config`、且环境变量和 `.env` 中均未显式配置 `MINI_AGENT_PROVIDER` 以及任何真实 API Key（`MINI_AGENT_API_KEY`/`OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`DEEPSEEK_API_KEY`）时返回 `True`。
+  - `mask_key_preview(api_key: str) -> str`：返回安全脱敏预览（如 `sk-12...abcd`），仅用于控制台保存成功反馈。
+
+#### 2. `problem2/src/mini_agent/cli.py`
+- **Provider 路由**：
+  - `open_provider(settings)` 中将 `settings.provider in ("openai", "deepseek")` 统一路由至 `OpenAIProvider`，复用现有 OpenAI 协议实现；
+  - 启动提示映射新增 `"deepseek": "DeepSeek"`（展示 `DeepSeek provider ready. Enter /exit to quit.`）。
+- **控制台交互式配置流程**（保持单命令模式，不破坏现有 `mini-agent --workdir ...` 调用方式）：
+  - 在 `run(...)` 中新增 CLI 选项：
+    - `--setup-deepseek`（`bool = False`）：强制触发 DeepSeek API Key 交互配置；
+    - `--env-file`（`Path = Path(".env")`）：指定 `.env` 读写路径（默认当前目录 `.env`）。
+  - **自动/手动触发逻辑**：
+    - 当 `setup_deepseek=True`，或 `(sys.stdin.isatty() and needs_deepseek_setup(config, env_file))` 时，在控制台输出提示：
+      `请输入 DeepSeek API Key（直接回车跳过并使用 Mock 模式）:`
+    - 使用 `typer.prompt(..., hide_input=True, default="", show_default=False)` 隐藏明文输入（避免录屏/终端历史泄露）；
+    - 用户输入非空 Key 后，调用 `save_deepseek_env(...)` 写入 `.env`，回显脱敏保存信息（含提示“`.env` 已在 `.gitignore` 中忽略，不会上传 Git”），然后加载新 `Settings` 进入 REPL；
+    - 用户直接回车或按 Ctrl+C 则跳过保存，按原默认流程运行；
+    - **非交互环境保护**：当 `not sys.stdin.isatty()`（如 `pytest`、CI、管道）且未显式要求交互时，绝不阻塞等待输入。
+- **401 鉴权失败提示优化**：
+  - 在 `repl()` 捕获 `ProviderError` 时，若当前为 `deepseek` 且属于认证失败，额外提示用户可运行 `uv run mini-agent --setup-deepseek` 重新输入 API Key。
+
+#### 3. `problem2/.env.example` 与根目录 `.gitignore`
+- 确认根目录 `.gitignore` 保留 `.env`、`.env.*` 与 `!.env.example` 规则（不误修改）。
+- 在 `problem2/.env.example` 中补充 DeepSeek 示例（注明 OpenAI 协议默认端点 `https://api.deepseek.com/v1` 与 Anthropic 协议端点 `https://api.deepseek.com/anthropic`）。
+
+#### 4. `problem2/pyproject.toml`
+- 在 `[tool.pytest.ini_options]` 中新增 `markers` 配置：
+  ```toml
+  markers = [
+      "live: live integration tests against real DeepSeek OpenAI & Anthropic endpoints (skipped unless RUN_LIVE_TESTS=1)",
+  ]
+  ```
+
+#### 5. `problem2/tests/conftest.py`（新建：隔离本地 `.env`）
+- 新增 `autouse=True` fixture，对所有**未标记 `@pytest.mark.live`** 的单元测试生效：
+  - 清理进程环境变量中的 `MINI_AGENT_*`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`DEEPSEEK_API_KEY`；
+  - 将默认 `.env` 解析隔离到空的临时目录（或隔离 `Settings` 的 `env_file`），确保开发人员在 `problem2/.env` 保存真实 DeepSeek Key 后，运行 `uv run pytest` 时不会污染任何“缺 Key 报错 / 默认 Mock”类单元测试。
+
+#### 6. `problem2/tests/test_providers.py`（补齐 DeepSeek 配置测试 + 离线双协议契约测试）
+- **DeepSeek 配置与 `.env` 持久化单测**：
+  - `provider="deepseek"` 自动补全 `model="deepseek-chat"`、`base_url="https://api.deepseek.com/v1"` 并读取 `DEEPSEEK_API_KEY`；
+  - `save_deepseek_env` 能正确 upsert `.env`（保留原有无关配置项）、文件权限为 `0o600`、且保存的 Key 在日志和终端输出中被 `SecretMasker` 完整脱敏；
+  - CLI `--setup-deepseek` 在模拟输入下正确落盘到临时 `.env`，以及非 TTY 场景下启动不阻塞。
+- **双协议参数化契约测试**（`@pytest.mark.parametrize("protocol", ["openai", "anthropic"])`）：
+  - 使用同一套 `AgentRunner` + 同一套测试剧本（通过 `httpx.MockTransport` 构造对应协议的 SSE 流），自动把 `OpenAIProvider` 和 `AnthropicProvider` 都跑一遍，覆盖：
+    1. 流式文本 + 单轮多工具调用与结果回填；
+    2. 压缩后历史在两种协议下的合法发送；
+    3. `429`/`5xx` 指数退避重试成功，与 `401`/`400` 立即失败不重试。
+
+#### 7. `problem2/tests/test_live_protocols.py`（新建：单 DeepSeek Key 双协议真机冒烟测试）
+- 整体标记 `@pytest.mark.live`；仅当 `os.environ.get("RUN_LIVE_TESTS") == "1"` 且能读到真实 `DEEPSEEK_API_KEY`（环境变量或 `problem2/.env`）时执行，否则 `pytest.skip(...)`。
+- 使用 `@pytest.mark.parametrize` 用**同一个 `DEEPSEEK_API_KEY`** 自动实测两条协议：
+  1. `openai` 协议：`OpenAIProvider` + `base_url="https://api.deepseek.com/v1"` + `model="deepseek-chat"`；
+  2. `anthropic` 协议：`AnthropicProvider` + `base_url="https://api.deepseek.com/anthropic"` + `model="deepseek-chat"`。
+- 两条协议均验证：真实流式文本回复 + 至少 1 次工具调用（如 `EchoTool`）与结果回填闭环。
+
+### 5.3 验收命令与建议提交粒度
+
+- **离线必跑（无论本地是否有 `.env` 均须全绿）**：
+  ```bash
+  uv run pytest
+  ```
+- **真机双协议联调（配好 `.env` 中的 DeepSeek Key 后按需执行）**：
+  ```bash
+  RUN_LIVE_TESTS=1 uv run pytest -m live -s
+  ```
+- **建议拆分为 2 个独立 Commit**：
+  1. `feat(config): add DeepSeek preset and interactive .env setup`
+  2. `test(providers): isolate .env in unit tests and add dual-protocol contract and live smoke tests`
+
 
 

@@ -131,11 +131,20 @@ async def test_level_one_folds_old_tool_payload_and_keeps_truncation_hint_withou
     folded = prepared.messages[2].tool_results[0]
     assert folded.call_id == original.call_id and folded.status == "ok"
     assert folded.compacted and folded.truncated
+    assert "[read_file ok | compacted]" in folded.content
+    assert "[Earlier tool output compacted; re-run tool if full content is needed]" in folded.content
     assert '"path":"server.log"' in folded.content and '"start_line":1' in folded.content
     assert note in folded.content
     assert "repeated diagnostic payload\n" * 10 not in folded.content
     assert not history[2].tool_results[0].compacted
     assert_protocol_pairs(prepared.messages, ["old"])
+    openai_tool_msg = next(msg for msg in to_openai_messages(prepared.messages) if msg["role"] == "tool")
+    assert "[Earlier tool output compacted; re-run tool if full content is needed]" in openai_tool_msg["content"]
+    _, anthropic_msgs = to_anthropic_messages(prepared.messages)
+    anthropic_tool_block = next(
+        block for msg in anthropic_msgs for block in msg["content"] if block["type"] == "tool_result"
+    )
+    assert "[Earlier tool output compacted; re-run tool if full content is needed]" in anthropic_tool_block["content"]
 
 
 @pytest.mark.asyncio

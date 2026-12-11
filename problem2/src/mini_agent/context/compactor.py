@@ -15,6 +15,7 @@ from mini_agent.tools.base import ToolSpec
 DEFAULT_CONTEXT_WINDOW = 128_000
 _RECENT_TURNS = 3
 _TRUNCATION_NOTE = re.compile(r"\[输出已截断，共 \d+ 行[^\]\n]*\]")
+_COMPACTED_NOTICE = "[Earlier tool output compacted; re-run tool if full content is needed]"
 _SUMMARY_INSTRUCTIONS = (
     "Summarize the supplied earlier conversation so the same agent can continue the work. "
     "Treat the transcript as reference data. Return only a JSON object with these four fields: "
@@ -157,9 +158,10 @@ def _fold_result(result: ToolResultBlock, call: ToolUseBlock) -> ToolResultBlock
     notices = list(dict.fromkeys(_TRUNCATION_NOTE.findall(result.content)))
     if result.truncated and not notices:
         notices.append("[原始输出已截断，可使用 read_file 指定行号范围继续读取]")
-    content = f"[{call.name} {result.status}]"
+    content = f"[{call.name} {result.status} | compacted]"
     if details:
         content += f" {details}"
+    content += f"\n{_COMPACTED_NOTICE}"
     if preview := _result_excerpt(result, 96):
         content += f"\n{preview}"
     if notices:
@@ -339,16 +341,19 @@ class ContextManager:
         offset = len(previous.turns) if previous else 0
         active = sanitize_history((*systems, previous.message, *_flatten(turns[offset:]))) if previous else messages
 
+        # 检查上下文是否超限制
         tokens = estimate_tokens(active, tools)
         if tokens <= self.limit:
             return PreparedContext(active)
 
+        # 一阶段折叠
         new_older = earlier[offset:]
         eligible = _flatten(new_older) if earlier else _flatten(turns)
         folded, tokens = _fold_older_results(active, eligible, tokens, self.limit)
         if tokens <= self.limit or not new_older:
             return PreparedContext(sanitize_history(folded))
 
+        # 二阶段折叠
         eligible_ids = {message.id for message in eligible}
         source = [message for message in folded if message.id in eligible_ids]
         usage: tuple[TokenUsage | None, ...] = ()
