@@ -15,7 +15,7 @@ from mini_agent.agent.loop import DEFAULT_MAX_STEPS
 from mini_agent.context.compactor import DEFAULT_CONTEXT_WINDOW
 from mini_agent.tools.base import OutputLimits
 
-DEEPSEEK_MODEL = "deepseek-chat"
+DEEPSEEK_MODEL = "deepseek-flash"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 _PROVIDER_KEYS = {
     "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
