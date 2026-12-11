@@ -8,6 +8,7 @@ from mini_agent.schema.message import TokenUsage, ToolUseBlock
 class TextDelta(BaseModel):
     type: Literal["text_delta"] = "text_delta"
     text: str
+    index: int | None = Field(default=None, ge=0)
 
 
 class ToolCallDelta(BaseModel):

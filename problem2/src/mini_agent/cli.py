@@ -1,19 +1,55 @@
 import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from itertools import repeat
+from pathlib import Path
+from typing import Annotated
 
+import anthropic
+import openai
 import typer
 
-from mini_agent.agent.loop import DEFAULT_MAX_STEPS, AgentRunner
+from mini_agent.agent.loop import AgentRunner
+from mini_agent.config import ConfigError, Settings, load_settings
+from mini_agent.observability.logger import JsonlLogger, LoggedProvider, SecretMasker
+from mini_agent.observability.renderer import TerminalRenderer
+from mini_agent.providers.anthropic_provider import AnthropicProvider
+from mini_agent.providers.base import BaseProvider, ProviderError
 from mini_agent.providers.mock_provider import MockProvider
+from mini_agent.providers.openai_provider import OpenAIProvider
+from mini_agent.providers.retry import RetryPolicy, RetryingProvider
 from mini_agent.schema.events import MessageDone, TextDelta
 
-app = typer.Typer(help="Mini Code Agent mock REPL.")
+app = typer.Typer(help="Mini Code Agent interactive CLI.")
 
 
-async def repl(runner: AgentRunner) -> None:
-    def print_text(text: str) -> None:
-        typer.echo(text, nl=False)
+@asynccontextmanager
+async def open_provider(settings: Settings) -> AsyncIterator[BaseProvider]:
+    if settings.provider == "mock":
+        response = (
+            TextDelta(text="This is a scripted mock response."),
+            MessageDone(finish_reason="stop"),
+        )
+        yield MockProvider(repeat(response))
+        return
 
+    assert settings.api_key is not None and settings.model is not None
+    api_key = settings.api_key.get_secret_value()
+    base_url = str(settings.base_url) if settings.base_url else None
+    if settings.provider == "openai":
+        async with openai.AsyncOpenAI(
+            api_key=api_key, base_url=base_url, timeout=settings.timeout, max_retries=0,
+        ) as client:
+            yield OpenAIProvider(client, settings.model, include_usage=settings.openai_include_usage)
+    else:
+        async with anthropic.AsyncAnthropic(
+            api_key=api_key, base_url=base_url, timeout=settings.timeout, max_retries=0,
+        ) as client:
+            yield AnthropicProvider(client, settings.model, max_tokens=settings.max_output_tokens)
+
+
+async def repl(runner: AgentRunner, renderer: TerminalRenderer) -> None:
     while True:
         try:
             prompt = (await asyncio.to_thread(input, "you> ")).strip()
@@ -24,23 +60,56 @@ async def repl(runner: AgentRunner) -> None:
         if not prompt:
             continue
 
-        result = await runner.run_turn(prompt, on_text=print_text)
-        typer.echo()
-        if result.status == "max_steps":
-            typer.echo(result.text)
+        start = len(runner.history)
+        failed = False
+        try:
+            result = await runner.run_turn(
+                prompt, on_text=renderer.text,
+                on_tool_call=renderer.tool_call, on_tool_result=renderer.tool_result,
+            )
+        except ProviderError as error:
+            failed = True
+            renderer.finish_text()
+            renderer.status(f"Error: {error}", style="red")
+        else:
+            renderer.finish_text()
+            if result.status == "max_steps":
+                renderer.status(result.text)
+        renderer.usage(runner.history[start:], failed=failed)
+
+
+async def run_session(settings: Settings, max_steps: int | None) -> None:
+    secrets = [settings.api_key.get_secret_value()] if settings.api_key else []
+    masker = SecretMasker.from_environment(secrets)
+    renderer = TerminalRenderer(masker)
+    # Route payload logging through the masker even when SDK debug flags are set.
+    for name in ("openai", "anthropic", "httpx", "httpx2", "httpcore", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+    async with open_provider(settings) as provider:
+        logged = LoggedProvider(
+            provider, JsonlLogger(settings.log_path, masker), name=settings.provider, model=settings.model,
+        )
+        runner = AgentRunner(
+            RetryingProvider(logged, RetryPolicy(max_retries=settings.max_retries)),
+            max_steps=max_steps if max_steps is not None else settings.max_steps,
+        )
+        name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic"}[settings.provider]
+        renderer.status(f"{name} provider ready. Enter /exit to quit.")
+        await repl(runner, renderer)
 
 
 @app.command()
 def run(
-    max_steps: int = typer.Option(DEFAULT_MAX_STEPS, min=1, help="Maximum model steps per turn."),
+    max_steps: Annotated[int | None, typer.Option(min=1, help="Maximum model steps per turn.")] = None,
+    config: Annotated[Path | None, typer.Option(help="Path to a JSON configuration file.")] = None,
 ) -> None:
-    response = (
-        TextDelta(text="This is a scripted mock response."),
-        MessageDone(finish_reason="stop"),
-    )
-    runner = AgentRunner(MockProvider(repeat(response)), max_steps=max_steps)
-    typer.echo("Mock provider ready. Enter /exit to quit.")
-    asyncio.run(repl(runner))
+    try:
+        settings = load_settings(config)
+    except ConfigError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(2) from None
+    asyncio.run(run_session(settings, max_steps))
 
 
 def main() -> None:

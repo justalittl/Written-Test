@@ -170,7 +170,10 @@ async def test_incomplete_stream_does_not_publish_or_execute_tool_calls() -> Non
     assert [message.role for message in runner.history] == ["user"]
 
 
-def test_mock_repl_accepts_two_prompts_and_exits() -> None:
+def test_mock_repl_accepts_two_prompts_and_exits(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MINI_AGENT_PROVIDER", "mock")
+    monkeypatch.setenv("MINI_AGENT_LOG_PATH", str(tmp_path / "test.jsonl"))
     result = CliRunner().invoke(app, ["--max-steps", "2"], input="one\ntwo\n/exit\n")
 
     assert result.exit_code == 0, result.output

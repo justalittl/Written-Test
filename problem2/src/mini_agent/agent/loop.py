@@ -1,11 +1,11 @@
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import ValidationError
 
-from mini_agent.providers.base import BaseProvider, NonRetryableProviderError
+from mini_agent.providers.base import BaseProvider, NonRetryableProviderError, ToolCallBuffer
 from mini_agent.schema.events import MessageDone, TextDelta, ToolCallDelta, ToolCallReady
 from mini_agent.schema.message import (
     ContentBlock,
@@ -23,29 +23,6 @@ DEFAULT_MAX_STEPS = 30
 class TurnResult:
     status: Literal["complete", "max_steps"]
     text: str
-
-
-@dataclass
-class _ToolCallBuffer:
-    call_id: str | None = None
-    name: str | None = None
-    arguments: list[str] = field(default_factory=list)
-
-    def append(self, event: ToolCallDelta) -> None:
-        if event.call_id is not None:
-            self.call_id = event.call_id
-        if event.name is not None:
-            self.name = event.name
-        self.arguments.append(event.arguments_delta)
-
-    def build(self) -> ToolUseBlock:
-        if not self.call_id or not self.name:
-            raise NonRetryableProviderError("A streamed tool call is missing its ID or name.")
-        return ToolUseBlock(
-            call_id=self.call_id,
-            name=self.name,
-            raw_arguments="".join(self.arguments),
-        )
 
 
 class AgentRunner:
@@ -69,6 +46,8 @@ class AgentRunner:
         *,
         cancel_event: asyncio.Event | None = None,
         on_text: Callable[[str], None] | None = None,
+        on_tool_call: Callable[[ToolUseBlock], None] | None = None,
+        on_tool_result: Callable[[ToolResultBlock], None] | None = None,
     ) -> TurnResult:
         event = cancel_event if cancel_event is not None else asyncio.Event()
         self.history.append(Message(role="user", blocks=[TextBlock(text=prompt)]))
@@ -81,7 +60,14 @@ class AgentRunner:
                 self.history.append(assistant)
                 return self.finish_turn(assistant)
 
-            results: list[ContentBlock] = [await self.execute_call(call) for call in calls]
+            results: list[ContentBlock] = []
+            for call in calls:
+                if on_tool_call is not None:
+                    on_tool_call(call)
+                result = await self.execute_call(call)
+                results.append(result)
+                if on_tool_result is not None:
+                    on_tool_result(result)
             # Publish the group in one operation so history has no unpaired calls.
             self.history.extend((assistant, Message(role="user", blocks=results)))
 
@@ -137,8 +123,8 @@ class AgentRunner:
         cancel_event: asyncio.Event,
         on_text: Callable[[str], None] | None,
     ) -> Message:
-        text_fragments: list[str] = []
-        pending: dict[int, _ToolCallBuffer] = {}
+        text_fragments: dict[int | None, list[str]] = {}
+        pending: dict[int, ToolCallBuffer] = {}
         ready: dict[int, ToolUseBlock] = {}
         done: MessageDone | None = None
 
@@ -146,12 +132,12 @@ class AgentRunner:
             if done is not None:
                 raise NonRetryableProviderError("The provider emitted events after MessageDone.")
             if isinstance(event, TextDelta):
-                text_fragments.append(event.text)
+                text_fragments.setdefault(event.index, []).append(event.text)
                 if on_text is not None:
                     on_text(event.text)
             elif isinstance(event, ToolCallDelta):
                 if event.index not in pending:
-                    pending[event.index] = _ToolCallBuffer()
+                    pending[event.index] = ToolCallBuffer()
                 pending[event.index].append(event)
             elif isinstance(event, ToolCallReady):
                 ready[event.index] = event.call.model_copy(deep=True)
@@ -168,10 +154,18 @@ class AgentRunner:
             raise NonRetryableProviderError("The model response contains duplicate tool call IDs.")
 
         blocks: list[ContentBlock] = []
-        text = "".join(text_fragments)
-        if text:
-            blocks.append(TextBlock(text=text))
-        blocks.extend(ready[index] for index in sorted(ready))
+        unindexed = "".join(text_fragments.pop(None, []))
+        if unindexed:
+            blocks.append(TextBlock(text=unindexed))
+        indexed: dict[int, ContentBlock] = {**ready}
+        for index, fragments in text_fragments.items():
+            if index is None:
+                continue
+            if index in indexed:
+                raise NonRetryableProviderError("A stream index contains both text and a tool call.")
+            if text := "".join(fragments):
+                indexed[index] = TextBlock(text=text)
+        blocks.extend(indexed[index] for index in sorted(indexed))
         if not blocks:
             raise NonRetryableProviderError("The model response contained no text or tool calls.")
         return Message(
