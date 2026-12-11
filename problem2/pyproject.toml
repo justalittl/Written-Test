@@ -33,3 +33,6 @@ packages = ["src/mini_agent"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "live: live integration tests against real DeepSeek OpenAI & Anthropic endpoints (skipped unless RUN_LIVE_TESTS=1)",
+]
