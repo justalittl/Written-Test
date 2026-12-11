@@ -40,6 +40,7 @@ class ToolOutput:
 class PreparedAction:
     preview: str
     execute: Callable[[], Awaitable[str | ToolOutput]]
+    interruptible: bool = False
 
 
 class BaseTool(ABC, Generic[ArgsT]):

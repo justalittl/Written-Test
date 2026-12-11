@@ -1,20 +1,24 @@
 import asyncio
 import logging
+import os
+import signal
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from itertools import repeat
 from pathlib import Path
+from threading import Thread
 from typing import Annotated
 
 import anthropic
 import openai
 import typer
 
-from mini_agent.agent.loop import AgentRunner
+from mini_agent.agent.loop import AgentRunner, await_or_cancel
 from mini_agent.config import (
     ConfigError, Settings, load_settings, mask_key_preview, needs_deepseek_setup, save_deepseek_env,
 )
+from mini_agent.context.session import SessionError, SessionJournal
 from mini_agent.observability.logger import JsonlLogger, LoggedProvider, SecretMasker
 from mini_agent.observability.renderer import TerminalRenderer
 from mini_agent.providers.anthropic_provider import AnthropicProvider
@@ -30,6 +34,108 @@ from mini_agent.tools.sandbox import WorkspaceSandbox
 from mini_agent.tools.shell_tool import RunShellTool
 
 app = typer.Typer(help="Mini Code Agent interactive CLI.")
+
+
+class _TerminalInput:
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+        self._pending: asyncio.Future[str | None] | None = None
+
+    async def read(self, prompt: str) -> str:
+        typer.echo(prompt, nl=False)
+        stdin = sys.stdin
+        if stdin.isatty() and hasattr(stdin, "fileno"):
+            if os.name == "nt":
+                return await self._read_windows()
+            return await self._read_posix(stdin.fileno(), stdin.encoding or "utf-8")
+        return await self._read_pipe()
+
+    async def _read_posix(self, fd: int, encoding: str) -> str:
+        loop = asyncio.get_running_loop()
+        while (end := self._buffer.find(b"\n")) < 0:
+            ready = loop.create_future()
+
+            def readable() -> None:
+                if not ready.done():
+                    ready.set_result(None)
+
+            loop.add_reader(fd, readable)
+            try:
+                await ready
+                chunk = os.read(fd, 4096)
+            finally:
+                loop.remove_reader(fd)
+            if not chunk:
+                if not self._buffer:
+                    raise EOFError
+                end = len(self._buffer)
+                break
+            self._buffer.extend(chunk)
+        line = self._buffer[:end]
+        del self._buffer[:end + 1]
+        return line.decode(encoding, errors="replace")
+
+    async def _read_windows(self) -> str:
+        import msvcrt
+
+        chars: list[str] = []
+        while True:
+            if not msvcrt.kbhit():
+                await asyncio.sleep(0.025)
+                continue
+            char = msvcrt.getwch()
+            if char == "\r":
+                typer.echo()
+                return "".join(chars)
+            if char == "\x1a":
+                raise EOFError
+            if char in ("\0", "\xe0"):
+                msvcrt.getwch()
+            elif char == "\b":
+                if chars:
+                    chars.pop()
+                    typer.echo("\b \b", nl=False)
+            elif char >= " ":
+                chars.append(char)
+                typer.echo(char, nl=False)
+
+    async def _read_pipe(self) -> str:
+        loop = asyncio.get_running_loop()
+        if self._pending is None:
+            pending = self._pending = loop.create_future()
+
+            def read_line() -> None:
+                try:
+                    line = input()
+                except (EOFError, OSError):
+                    line = None
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(pending.set_result, line)
+
+            # A pipe may stay open after SIGINT. Keep one reader so it cannot consume
+            # the next prompt's line after a cancelled confirmation.
+            Thread(target=read_line, daemon=True).start()
+        line = await asyncio.shield(self._pending)
+        self._pending = None
+        if line is None:
+            raise EOFError
+        return line
+
+
+class _Interrupts:
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.exit = asyncio.Event()
+        self.turn: asyncio.Event | None = None
+        self._last = float("-inf")
+
+    def receive(self) -> None:
+        now = self.loop.time()
+        if self.turn is None or now - self._last <= 1.5:
+            self.exit.set()
+        if self.turn is not None:
+            self.turn.set()
+        self._last = now
 
 
 @asynccontextmanager
@@ -57,12 +163,19 @@ async def open_provider(settings: Settings) -> AsyncIterator[BaseProvider]:
             yield AnthropicProvider(client, settings.model, max_tokens=settings.max_output_tokens)
 
 
-async def repl(runner: AgentRunner, renderer: TerminalRenderer, *, provider_name: str = "mock") -> None:
-    while True:
+async def repl(
+    runner: AgentRunner, renderer: TerminalRenderer, terminal: _TerminalInput, interrupts: _Interrupts,
+    *, provider_name: str = "mock",
+) -> None:
+    while not interrupts.exit.is_set():
         try:
-            prompt = (await asyncio.to_thread(input, "you> ")).strip()
+            prompt = (await await_or_cancel(terminal.read("you> "), interrupts.exit)).strip()
         except EOFError:
             return
+        except asyncio.CancelledError:
+            if interrupts.exit.is_set():
+                return
+            raise
         if prompt == "/exit":
             return
         if not prompt:
@@ -70,11 +183,18 @@ async def repl(runner: AgentRunner, renderer: TerminalRenderer, *, provider_name
 
         start = len(runner.history)
         failed = False
+        cancel_event = interrupts.turn = asyncio.Event()
         try:
             result = await runner.run_turn(
-                prompt, on_text=renderer.text,
+                prompt, cancel_event=cancel_event, on_text=renderer.text,
                 on_tool_call=renderer.tool_call, on_tool_result=renderer.tool_result,
             )
+        except asyncio.CancelledError:
+            if not cancel_event.is_set():
+                raise
+            failed = True
+            renderer.finish_text()
+            renderer.status("[cancelled by user]")
         except ProviderError as error:
             failed = True
             renderer.finish_text()
@@ -85,13 +205,18 @@ async def repl(runner: AgentRunner, renderer: TerminalRenderer, *, provider_name
             renderer.finish_text()
             if result.status == "max_steps":
                 renderer.status(result.text)
+        finally:
+            interrupts.turn = None
         renderer.usage(runner.history[start:], failed=failed, summary_usage=runner.summary_usage)
 
 
-async def run_session(settings: Settings, max_steps: int | None, sandbox: WorkspaceSandbox, yes: bool) -> None:
+async def run_session(
+    settings: Settings, max_steps: int | None, sandbox: WorkspaceSandbox, yes: bool, resume: str | None = None,
+) -> None:
     secrets = [settings.api_key.get_secret_value()] if settings.api_key else []
     masker = SecretMasker.from_environment(secrets)
     renderer = TerminalRenderer(masker)
+    terminal = _TerminalInput()
     # Route payload logging through the masker even when SDK debug flags are set.
     for name in ("openai", "anthropic", "httpx", "httpx2", "httpcore", "httpcore2"):
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -100,10 +225,16 @@ async def run_session(settings: Settings, max_steps: int | None, sandbox: Worksp
         renderer.action_preview(preview)
         if yes:
             return True
-        try:
-            return await asyncio.to_thread(typer.confirm, "Allow this operation?", default=False)
-        except (EOFError, typer.Abort):
-            return False
+        while True:
+            try:
+                answer = (await terminal.read("Allow this operation? [y/N]: ")).strip().lower()
+            except EOFError:
+                return False
+            if answer in {"y", "yes"}:
+                return True
+            if answer in {"", "n", "no"}:
+                return False
+            renderer.status("Enter y or n.")
 
     limits = OutputLimits(lines=settings.max_tool_output_lines, bytes=settings.max_tool_output_bytes)
     registry = ToolRegistry([
@@ -114,23 +245,31 @@ async def run_session(settings: Settings, max_steps: int | None, sandbox: Worksp
         GrepTool(sandbox, limits),
         RunShellTool(sandbox, limits),
     ])
-    async with open_provider(settings) as provider:
-        logged = LoggedProvider(
-            provider, JsonlLogger(settings.log_path, masker), name=settings.provider, model=settings.model,
-        )
-        runner = AgentRunner(
-            RetryingProvider(logged, RetryPolicy(max_retries=settings.max_retries)),
-            registry,
-            max_steps=max_steps if max_steps is not None else settings.max_steps,
-            context_window=settings.context_window,
-            output_limits=limits,
-            confirm=confirm,
-        )
-        name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic", "deepseek": "DeepSeek"}[
-            settings.provider
-        ]
-        renderer.status(f"{name} provider ready. Enter /exit to quit.")
-        await repl(runner, renderer, provider_name=settings.provider)
+    interrupts = _Interrupts()
+    previous_handler = signal.signal(signal.SIGINT, lambda *_: interrupts.loop.call_soon_threadsafe(interrupts.receive))
+    try:
+        with SessionJournal(Path(".sessions"), resume, masker=masker) as journal:
+            async with open_provider(settings) as provider:
+                logged = LoggedProvider(
+                    provider, JsonlLogger(settings.log_path, masker), name=settings.provider, model=settings.model,
+                )
+                runner = AgentRunner(
+                    RetryingProvider(logged, RetryPolicy(max_retries=settings.max_retries)),
+                    registry,
+                    max_steps=max_steps if max_steps is not None else settings.max_steps,
+                    context_window=settings.context_window,
+                    output_limits=limits,
+                    confirm=confirm,
+                    session=journal,
+                )
+                name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic", "deepseek": "DeepSeek"}[
+                    settings.provider
+                ]
+                renderer.status(f"{name} provider ready. Enter /exit to quit.")
+                renderer.status(f"Session ID: {journal.id}")
+                await repl(runner, renderer, terminal, interrupts, provider_name=settings.provider)
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
 
 
 @app.command()
@@ -142,6 +281,7 @@ def run(
     ] = False,
     env_file: Annotated[Path, typer.Option(help="Path to the local .env configuration file.")] = Path(".env"),
     workdir: Annotated[Path, typer.Option(help="Workspace directory for local tools.")] = Path("."),
+    resume: Annotated[str | None, typer.Option(help="Resume a local conversation by session ID.")] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Approve tool actions without prompting.")] = False,
 ) -> None:
     try:
@@ -161,7 +301,11 @@ def run(
     except (ConfigError, ToolError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
-    asyncio.run(run_session(settings, max_steps, sandbox, yes))
+    try:
+        asyncio.run(run_session(settings, max_steps, sandbox, yes, resume))
+    except SessionError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(2) from None
 
 
 def main() -> None:

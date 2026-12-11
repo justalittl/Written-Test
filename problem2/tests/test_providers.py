@@ -441,7 +441,7 @@ def test_cli_uses_configured_openai_provider_with_no_sdk_retries(tmp_path, monke
 def test_deepseek_preset_and_explicit_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "process-deepseek-key")
     settings = Settings(provider="deepseek")
-    assert settings.model == "deepseek-chat"
+    assert settings.model == "deepseek-flash"
     assert str(settings.base_url) == "https://api.deepseek.com/v1"
     assert settings.api_key.get_secret_value() == "process-deepseek-key"
 

@@ -1,12 +1,13 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import ValidationError
 
 from mini_agent.context.compactor import DEFAULT_CONTEXT_WINDOW, ContextManager
-from mini_agent.providers.base import BaseProvider, NonRetryableProviderError, ToolCallBuffer
+from mini_agent.context.session import SessionJournal, cancelled_result, result_message
+from mini_agent.providers.base import BaseProvider, NonRetryableProviderError, ProviderError, ToolCallBuffer
 from mini_agent.schema.events import MessageDone, TextDelta, ToolCallDelta, ToolCallReady
 from mini_agent.schema.message import (
     ContentBlock,
@@ -20,6 +21,25 @@ from mini_agent.tools.base import ConfirmedTool, OutputLimits, ToolError, ToolOu
 from mini_agent.tools.output import truncate_tool_output
 
 DEFAULT_MAX_STEPS = 30
+_T = TypeVar("_T")
+_CANCEL_MARKER = "[cancelled by user]"
+
+
+async def await_or_cancel(operation: Awaitable[_T], event: asyncio.Event) -> _T:
+    """Cancel blocked work and let it finish cleanup before continuing the turn."""
+    work = asyncio.ensure_future(operation)
+    signal = asyncio.create_task(event.wait())
+    try:
+        if not event.is_set():
+            await asyncio.wait((work, signal), return_when=asyncio.FIRST_COMPLETED)
+        if not work.done():
+            work.cancel()
+        return await work
+    finally:
+        signal.cancel()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(work, signal, return_exceptions=True)
 
 
 @dataclass(frozen=True)
@@ -38,6 +58,7 @@ class AgentRunner:
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         output_limits: OutputLimits = OutputLimits(),
         confirm: Callable[[str], Awaitable[bool]] | None = None,
+        session: SessionJournal | None = None,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1.")
@@ -47,7 +68,8 @@ class AgentRunner:
         self.context = ContextManager(context_window)
         self.output_limits = output_limits
         self.confirm = confirm
-        self.history: list[Message] = []
+        self.session = session
+        self.history = list(session.history) if session is not None else []
         self.summary_usage: list[TokenUsage | None] = []
 
     async def run_turn(
@@ -61,28 +83,82 @@ class AgentRunner:
     ) -> TurnResult:
         event = cancel_event if cancel_event is not None else asyncio.Event()
         self.summary_usage.clear()
-        self.history.append(Message(role="user", blocks=[TextBlock(text=prompt)]))
+        self._append_message(Message(role="user", blocks=[TextBlock(text=prompt)]))
+        try:
+            answer = None
+            for _ in range(self.max_steps):
+                assistant = await self._request_response(event, on_text)
+                if not assistant.tool_calls:
+                    self._append_message(assistant)
+                    answer = assistant
+                    break
+                await self._execute_batch(assistant, event, on_tool_call, on_tool_result)
+        except (asyncio.CancelledError, ProviderError):
+            if self.session is not None:
+                self.session.end_turn()
+            raise
 
-        for _ in range(self.max_steps):
-            messages = await self.prepare_history(event)
-            assistant = await self._stream_response(messages, event, on_text)
-            calls = assistant.tool_calls
-            if not calls:
-                self.history.append(assistant)
-                return self.finish_turn(assistant)
+        if self.session is not None:
+            self.session.end_turn()
+        return self.finish_turn(answer)
 
-            results: list[ContentBlock] = []
+    def _append_message(self, message: Message) -> None:
+        if self.session is not None:
+            self.session.append_message(message)
+        self.history.append(message)
+
+    async def _request_response(
+        self, event: asyncio.Event, on_text: Callable[[str], None] | None,
+    ) -> Message:
+        fragments: list[str] = []
+
+        def collect(delta: str) -> None:
+            fragments.append(delta)
+            if on_text is not None:
+                on_text(delta)
+
+        try:
+            messages = await await_or_cancel(self.prepare_history(event), event)
+            return await await_or_cancel(self._stream_response(messages, event, collect), event)
+        except asyncio.CancelledError:
+            partial = "".join(fragments)
+            text = f"{partial}\n{_CANCEL_MARKER}" if partial else _CANCEL_MARKER
+            self._append_message(Message(role="assistant", status="interrupted", blocks=[TextBlock(text=text)]))
+            raise
+
+    async def _execute_batch(
+        self, assistant: Message, event: asyncio.Event,
+        on_tool_call: Callable[[ToolUseBlock], None] | None,
+        on_tool_result: Callable[[ToolResultBlock], None] | None,
+    ) -> None:
+        calls = assistant.tool_calls
+        results: list[ToolResultBlock] = []
+        if self.session is not None:
+            self.session.append_message(assistant)
+
+        def remember(result: ToolResultBlock) -> None:
+            if self.session is not None:
+                self.session.append_result(result)
+            results.append(result)
+
+        try:
             for call in calls:
+                if event.is_set():
+                    raise asyncio.CancelledError
                 if on_tool_call is not None:
                     on_tool_call(call)
-                result = await self.execute_call(call)
-                results.append(result)
+                result = await self.execute_call(call, cancel_event=event)
+                remember(result)
                 if on_tool_result is not None:
                     on_tool_result(result)
-            # Publish the group in one operation so history has no unpaired calls.
-            self.history.extend((assistant, Message(role="user", blocks=results)))
-
-        return self.finish_turn(None)
+            if event.is_set():
+                raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            for call in calls[len(results):]:
+                remember(cancelled_result(call))
+            self.history.extend((assistant, result_message(assistant, results)))
+            raise
+        self.history.extend((assistant, result_message(assistant, results)))
 
     async def prepare_history(self, cancel_event: asyncio.Event | None = None) -> Sequence[Message]:
         """Pre-LLM hook for preparing the next request's conversation history."""
@@ -91,8 +167,11 @@ class AgentRunner:
         self.summary_usage.extend(context.summary_usage)
         return context.messages
 
-    async def execute_call(self, call: ToolUseBlock) -> ToolResultBlock:
+    async def execute_call(
+        self, call: ToolUseBlock, *, cancel_event: asyncio.Event | None = None,
+    ) -> ToolResultBlock:
         """Pre-tool entry point for validation and execution."""
+        event = cancel_event if cancel_event is not None else asyncio.Event()
         tool = self.registry.get(call.name)
         try:
             if tool is None:
@@ -100,8 +179,8 @@ class AgentRunner:
             arguments = tool.args_model.model_validate_json(call.raw_arguments)
             call.parsed_args = arguments.model_dump(mode="json")
             if isinstance(tool, ConfirmedTool):
-                action = await tool.prepare(arguments)
-                if self.confirm is None or not await self.confirm(action.preview):
+                action = await await_or_cancel(tool.prepare(arguments), event)
+                if self.confirm is None or not await await_or_cancel(self.confirm(action.preview), event):
                     return ToolResultBlock(
                         call_id=call.call_id,
                         name=call.name,
@@ -109,9 +188,15 @@ class AgentRunner:
                         is_error=True,
                         status="rejected",
                     )
-                output = await action.execute()
+                if event.is_set():
+                    raise asyncio.CancelledError
+                # File mutations run in a thread and must report their actual result once started.
+                if action.interruptible:
+                    output = await await_or_cancel(action.execute(), event)
+                else:
+                    output = await action.execute()
             else:
-                output = await tool.run(arguments)
+                output = await await_or_cancel(tool.run(arguments), event)
         except ValidationError as error:
             details = "\n".join(
                 f"{'.'.join(map(str, issue['loc'])) or 'arguments'}: {issue['msg']}"

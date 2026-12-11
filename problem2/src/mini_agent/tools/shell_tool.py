@@ -2,8 +2,10 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 from contextlib import suppress
 from functools import partial
+from pathlib import Path
 
 from pydantic import Field
 
@@ -22,12 +24,38 @@ async def _drain(stream: asyncio.StreamReader, output: OutputBuffer) -> None:
         output.append(chunk)
 
 
-def _kill_process(process: asyncio.subprocess.Process) -> None:
-    with suppress(ProcessLookupError):
-        if os.name == "posix":
-            os.killpg(process.pid, signal.SIGKILL)
-        elif process.returncode is None:
+async def _terminate_windows(process: asyncio.subprocess.Process) -> None:
+    executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            str(executable), "/T", "/F", "/PID", str(process.pid),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(killer.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            with suppress(ProcessLookupError):
+                killer.kill()
+            await killer.wait()
+    except OSError:
+        pass
+    if process.returncode is None:
+        with suppress(ProcessLookupError):
             process.kill()
+
+
+async def _terminate_process_tree(process: asyncio.subprocess.Process) -> None:
+    if os.name == "nt":
+        await _terminate_windows(process)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.2)
+        # The group leader may already have exited while a grandchild still runs.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
 
 
 def _split_limit(limit: int, stdout: int, stderr: int) -> tuple[int, int]:
@@ -51,26 +79,39 @@ class RunShellTool(ConfirmedTool[RunShellArguments]):
         return PreparedAction(
             preview=f"Run in {self.sandbox.root} (timeout {arguments.timeout:g}s)\n{arguments.command}",
             execute=partial(self._run, arguments),
+            interruptible=True,
         )
 
     async def _run(self, arguments: RunShellArguments) -> ToolOutput:
-        process = await asyncio.create_subprocess_shell(
+        options = (
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+            else {"start_new_session": True}
+        )
+        launch = asyncio.create_task(asyncio.create_subprocess_shell(
             arguments.command,
             cwd=self.sandbox.root,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            start_new_session=os.name == "posix",
-        )
+            **options,
+        ))
+        cancelled_during_launch = False
+        try:
+            process = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            cancelled_during_launch = True
+            process = await launch
         assert process.stdout is not None and process.stderr is not None
         stdout = OutputBuffer(self.limits)
         stderr = OutputBuffer(self.limits)
         completion = asyncio.gather(_drain(process.stdout, stdout), _drain(process.stderr, stderr), process.wait())
         timed_out = False
         try:
+            if cancelled_during_launch:
+                raise asyncio.CancelledError
             await asyncio.wait_for(asyncio.shield(completion), timeout=arguments.timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError) as error:
-            _kill_process(process)
+            await _terminate_process_tree(process)
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(completion, timeout=1)
             if isinstance(error, asyncio.CancelledError):
