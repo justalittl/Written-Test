@@ -10,19 +10,16 @@ from mini_agent.providers.base import RetryableProviderError, ToolCallBuffer
 from mini_agent.providers.retry import api_error
 from mini_agent.schema.events import MessageDone, StreamEvent, TextDelta, ToolCallReady
 from mini_agent.schema.message import Message, TextBlock, TokenUsage, ToolResultBlock, ToolUseBlock
+from mini_agent.schema.tool_input import decode_tool_input
 from mini_agent.tools.base import ToolSpec
 
 
 def _tool_input(call: ToolUseBlock) -> dict[str, Any]:
     try:
-        data = json.loads(call.raw_arguments)
-        if isinstance(data, dict):
-            json.dumps(data, allow_nan=False)
-            return data
-    except ValueError:
-        pass
-    # Invalid raw input remains in canonical history and is explained by its tool result.
-    return {}
+        return decode_tool_input(call.raw_arguments)
+    except (ValueError, RecursionError):
+        # Invalid raw input remains in canonical history and is explained by its tool result.
+        return {}
 
 
 def to_anthropic_messages(messages: Sequence[Message]) -> tuple[str, list[dict[str, Any]]]:

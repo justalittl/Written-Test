@@ -10,7 +10,16 @@ from mini_agent.providers.base import RetryableProviderError, ToolCallBuffer
 from mini_agent.providers.retry import api_error
 from mini_agent.schema.events import MessageDone, StreamEvent, TextDelta, ToolCallDelta, ToolCallReady
 from mini_agent.schema.message import Message, TokenUsage
+from mini_agent.schema.tool_input import decode_tool_input
 from mini_agent.tools.base import ToolSpec
+
+
+def _replay_arguments(raw: str) -> str:
+    try:
+        decode_tool_input(raw)
+    except (ValueError, RecursionError):
+        return "{}"
+    return raw
 
 
 def to_openai_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
@@ -32,7 +41,7 @@ def to_openai_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
                 {
                     "id": call.call_id,
                     "type": "function",
-                    "function": {"name": call.name, "arguments": call.raw_arguments},
+                    "function": {"name": call.name, "arguments": _replay_arguments(call.raw_arguments)},
                 }
                 for call in calls
             ]

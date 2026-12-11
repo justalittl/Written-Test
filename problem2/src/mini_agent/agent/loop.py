@@ -5,6 +5,8 @@ from typing import Literal, TypeVar
 
 from pydantic import ValidationError
 
+from mini_agent.agent.guardrails import LoopDecision, LoopDetector
+from mini_agent.agent.parser import BoundToolCall, bind_tool_call, normalize_text_tool_call, validation_details
 from mini_agent.context.compactor import DEFAULT_CONTEXT_WINDOW, ContextManager
 from mini_agent.context.session import SessionJournal, cancelled_result, result_message
 from mini_agent.providers.base import BaseProvider, NonRetryableProviderError, ProviderError, ToolCallBuffer
@@ -23,6 +25,10 @@ from mini_agent.tools.output import truncate_tool_output
 DEFAULT_MAX_STEPS = 30
 _T = TypeVar("_T")
 _CANCEL_MARKER = "[cancelled by user]"
+_LOOP_GUIDANCE = {
+    "warn": "Repeated tool call pattern detected. Choose different steps or explain what is blocking progress.",
+    "stop": "The tool call pattern repeated after a warning. This turn has stopped for user input.",
+}
 
 
 async def await_or_cancel(operation: Awaitable[_T], event: asyncio.Event) -> _T:
@@ -44,7 +50,7 @@ async def await_or_cancel(operation: Awaitable[_T], event: asyncio.Event) -> _T:
 
 @dataclass(frozen=True)
 class TurnResult:
-    status: Literal["complete", "max_steps"]
+    status: Literal["complete", "max_steps", "tool_loop"]
     text: str
 
 
@@ -86,13 +92,18 @@ class AgentRunner:
         self._append_message(Message(role="user", blocks=[TextBlock(text=prompt)]))
         try:
             answer = None
+            decision = None
+            detector = LoopDetector()
             for _ in range(self.max_steps):
                 assistant = await self._request_response(event, on_text)
+                assistant = normalize_text_tool_call(assistant, self.registry)
                 if not assistant.tool_calls:
                     self._append_message(assistant)
                     answer = assistant
                     break
-                await self._execute_batch(assistant, event, on_tool_call, on_tool_result)
+                decision = await self._execute_batch(assistant, event, detector, on_tool_call, on_tool_result)
+                if decision == "stop":
+                    break
         except (asyncio.CancelledError, ProviderError):
             if self.session is not None:
                 self.session.end_turn()
@@ -100,7 +111,7 @@ class AgentRunner:
 
         if self.session is not None:
             self.session.end_turn()
-        return self.finish_turn(answer)
+        return self.finish_turn(answer, stopped_for_loop=decision == "stop")
 
     def _append_message(self, message: Message) -> None:
         if self.session is not None:
@@ -127,10 +138,10 @@ class AgentRunner:
             raise
 
     async def _execute_batch(
-        self, assistant: Message, event: asyncio.Event,
+        self, assistant: Message, event: asyncio.Event, detector: LoopDetector,
         on_tool_call: Callable[[ToolUseBlock], None] | None,
         on_tool_result: Callable[[ToolResultBlock], None] | None,
-    ) -> None:
+    ) -> LoopDecision | None:
         calls = assistant.tool_calls
         results: list[ToolResultBlock] = []
         if self.session is not None:
@@ -142,12 +153,23 @@ class AgentRunner:
             results.append(result)
 
         try:
+            decision = None
             for call in calls:
                 if event.is_set():
                     raise asyncio.CancelledError
                 if on_tool_call is not None:
                     on_tool_call(call)
-                result = await self.execute_call(call, cancel_event=event)
+                if decision is not None:
+                    result = self._tool_error(call, "Tool call skipped after loop detection in this batch.")
+                else:
+                    bound = self._bind_call(call, assistant.finish_reason)
+                    decision = detector.observe(call)
+                    if decision is not None:
+                        result = self._tool_error(call, _LOOP_GUIDANCE[decision])
+                    elif isinstance(bound, ToolResultBlock):
+                        result = bound
+                    else:
+                        result = await self._execute_bound_call(call, bound, event)
                 remember(result)
                 if on_tool_result is not None:
                     on_tool_result(result)
@@ -159,6 +181,7 @@ class AgentRunner:
             self.history.extend((assistant, result_message(assistant, results)))
             raise
         self.history.extend((assistant, result_message(assistant, results)))
+        return decision
 
     async def prepare_history(self, cancel_event: asyncio.Event | None = None) -> Sequence[Message]:
         """Pre-LLM hook for preparing the next request's conversation history."""
@@ -168,16 +191,26 @@ class AgentRunner:
         return context.messages
 
     async def execute_call(
-        self, call: ToolUseBlock, *, cancel_event: asyncio.Event | None = None,
+        self, call: ToolUseBlock, *, cancel_event: asyncio.Event | None = None, finish_reason: str | None = None,
     ) -> ToolResultBlock:
         """Pre-tool entry point for validation and execution."""
+        bound = self._bind_call(call, finish_reason)
+        if isinstance(bound, ToolResultBlock):
+            return bound
         event = cancel_event if cancel_event is not None else asyncio.Event()
-        tool = self.registry.get(call.name)
+        return await self._execute_bound_call(call, bound, event)
+
+    def _bind_call(self, call: ToolUseBlock, finish_reason: str | None) -> BoundToolCall | ToolResultBlock:
         try:
-            if tool is None:
-                raise ToolError(f"Unknown tool: {call.name}")
-            arguments = tool.args_model.model_validate_json(call.raw_arguments)
-            call.parsed_args = arguments.model_dump(mode="json")
+            return bind_tool_call(call, self.registry, finish_reason)
+        except ToolError as error:
+            return self._tool_error(call, str(error))
+
+    async def _execute_bound_call(
+        self, call: ToolUseBlock, bound: BoundToolCall, event: asyncio.Event,
+    ) -> ToolResultBlock:
+        tool, arguments = bound.tool, bound.arguments
+        try:
             if isinstance(tool, ConfirmedTool):
                 action = await await_or_cancel(tool.prepare(arguments), event)
                 if self.confirm is None or not await await_or_cancel(self.confirm(action.preview), event):
@@ -198,15 +231,17 @@ class AgentRunner:
             else:
                 output = await await_or_cancel(tool.run(arguments), event)
         except ValidationError as error:
-            details = "\n".join(
-                f"{'.'.join(map(str, issue['loc'])) or 'arguments'}: {issue['msg']}"
-                for issue in error.errors(include_input=False, include_url=False)
-            )
-            output = ToolOutput(content=details, is_error=True)
+            return self._tool_error(call, validation_details(error))
         except (ToolError, OSError, UnicodeError) as error:
-            output = ToolOutput(content=str(error), is_error=True)
+            return self._tool_error(call, str(error))
         if isinstance(output, str):
             output = ToolOutput(content=output)
+        return self._tool_result(call, output)
+
+    def _tool_error(self, call: ToolUseBlock, message: str) -> ToolResultBlock:
+        return self._tool_result(call, ToolOutput(content=message, is_error=True))
+
+    def _tool_result(self, call: ToolUseBlock, output: ToolOutput) -> ToolResultBlock:
         output = truncate_tool_output(output, self.output_limits)
         return ToolResultBlock(
             call_id=call.call_id,
@@ -217,8 +252,13 @@ class AgentRunner:
             truncated=output.truncated,
         )
 
-    def finish_turn(self, assistant: Message | None) -> TurnResult:
+    def finish_turn(self, assistant: Message | None, *, stopped_for_loop: bool = False) -> TurnResult:
         """Post-turn hook for reporting the outcome to the caller."""
+        if stopped_for_loop:
+            return TurnResult(
+                status="tool_loop",
+                text="Stopped after repeated tool calls. Enter a new instruction to continue.",
+            )
         if assistant is not None:
             return TurnResult(status="complete", text=assistant.text)
         return TurnResult(

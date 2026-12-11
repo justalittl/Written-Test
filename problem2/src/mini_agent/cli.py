@@ -203,7 +203,7 @@ async def repl(
                 renderer.status("运行 uv run mini-agent --setup-deepseek 重新输入 DeepSeek API Key。")
         else:
             renderer.finish_text()
-            if result.status == "max_steps":
+            if result.status != "complete":
                 renderer.status(result.text)
         finally:
             interrupts.turn = None
