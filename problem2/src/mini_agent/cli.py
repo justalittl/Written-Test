@@ -20,6 +20,11 @@ from mini_agent.providers.mock_provider import MockProvider
 from mini_agent.providers.openai_provider import OpenAIProvider
 from mini_agent.providers.retry import RetryPolicy, RetryingProvider
 from mini_agent.schema.events import MessageDone, TextDelta
+from mini_agent.tools.base import ToolError, ToolRegistry
+from mini_agent.tools.fs_tools import EditFileTool, GrepTool, ListFilesTool, ReadFileTool, WriteFileTool
+from mini_agent.tools.output import OutputLimits
+from mini_agent.tools.sandbox import WorkspaceSandbox
+from mini_agent.tools.shell_tool import RunShellTool
 
 app = typer.Typer(help="Mini Code Agent interactive CLI.")
 
@@ -78,7 +83,7 @@ async def repl(runner: AgentRunner, renderer: TerminalRenderer) -> None:
         renderer.usage(runner.history[start:], failed=failed)
 
 
-async def run_session(settings: Settings, max_steps: int | None) -> None:
+async def run_session(settings: Settings, max_steps: int | None, sandbox: WorkspaceSandbox, yes: bool) -> None:
     secrets = [settings.api_key.get_secret_value()] if settings.api_key else []
     masker = SecretMasker.from_environment(secrets)
     renderer = TerminalRenderer(masker)
@@ -86,13 +91,33 @@ async def run_session(settings: Settings, max_steps: int | None) -> None:
     for name in ("openai", "anthropic", "httpx", "httpx2", "httpcore", "httpcore2"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
+    async def confirm(preview: str) -> bool:
+        renderer.action_preview(preview)
+        if yes:
+            return True
+        try:
+            return await asyncio.to_thread(typer.confirm, "Allow this operation?", default=False)
+        except (EOFError, typer.Abort):
+            return False
+
+    limits = OutputLimits(lines=settings.max_tool_output_lines, bytes=settings.max_tool_output_bytes)
+    registry = ToolRegistry([
+        ListFilesTool(sandbox, limits),
+        ReadFileTool(sandbox, limits),
+        WriteFileTool(sandbox),
+        EditFileTool(sandbox),
+        GrepTool(sandbox, limits),
+        RunShellTool(sandbox, limits),
+    ])
     async with open_provider(settings) as provider:
         logged = LoggedProvider(
             provider, JsonlLogger(settings.log_path, masker), name=settings.provider, model=settings.model,
         )
         runner = AgentRunner(
             RetryingProvider(logged, RetryPolicy(max_retries=settings.max_retries)),
+            registry,
             max_steps=max_steps if max_steps is not None else settings.max_steps,
+            confirm=confirm,
         )
         name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic"}[settings.provider]
         renderer.status(f"{name} provider ready. Enter /exit to quit.")
@@ -103,13 +128,16 @@ async def run_session(settings: Settings, max_steps: int | None) -> None:
 def run(
     max_steps: Annotated[int | None, typer.Option(min=1, help="Maximum model steps per turn.")] = None,
     config: Annotated[Path | None, typer.Option(help="Path to a JSON configuration file.")] = None,
+    workdir: Annotated[Path, typer.Option(help="Workspace directory for local tools.")] = Path("."),
+    yes: Annotated[bool, typer.Option("--yes", help="Approve tool actions without prompting.")] = False,
 ) -> None:
     try:
         settings = load_settings(config)
-    except ConfigError as error:
+        sandbox = WorkspaceSandbox(workdir)
+    except (ConfigError, ToolError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
-    asyncio.run(run_session(settings, max_steps))
+    asyncio.run(run_session(settings, max_steps, sandbox, yes))
 
 
 def main() -> None:

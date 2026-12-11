@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,7 +14,7 @@ from mini_agent.schema.message import (
     ToolResultBlock,
     ToolUseBlock,
 )
-from mini_agent.tools.base import ToolError, ToolRegistry
+from mini_agent.tools.base import ConfirmedTool, ToolError, ToolOutput, ToolRegistry
 
 DEFAULT_MAX_STEPS = 30
 
@@ -32,12 +32,14 @@ class AgentRunner:
         registry: ToolRegistry | None = None,
         *,
         max_steps: int = DEFAULT_MAX_STEPS,
+        confirm: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1.")
         self.provider = provider
         self.registry = registry if registry is not None else ToolRegistry()
         self.max_steps = max_steps
+        self.confirm = confirm
         self.history: list[Message] = []
 
     async def run_turn(
@@ -85,7 +87,19 @@ class AgentRunner:
                 raise ToolError(f"Unknown tool: {call.name}")
             arguments = tool.args_model.model_validate_json(call.raw_arguments)
             call.parsed_args = arguments.model_dump(mode="json")
-            content = await tool.run(arguments)
+            if isinstance(tool, ConfirmedTool):
+                action = await tool.prepare(arguments)
+                if self.confirm is None or not await self.confirm(action.preview):
+                    return ToolResultBlock(
+                        call_id=call.call_id,
+                        name=call.name,
+                        content="User rejected this operation.",
+                        is_error=True,
+                        status="rejected",
+                    )
+                output = await action.execute()
+            else:
+                output = await tool.run(arguments)
         except ValidationError as error:
             details = "\n".join(
                 f"{'.'.join(map(str, issue['loc'])) or 'arguments'}: {issue['msg']}"
@@ -98,7 +112,7 @@ class AgentRunner:
                 is_error=True,
                 status="error",
             )
-        except ToolError as error:
+        except (ToolError, OSError, UnicodeError) as error:
             return ToolResultBlock(
                 call_id=call.call_id,
                 name=call.name,
@@ -106,7 +120,16 @@ class AgentRunner:
                 is_error=True,
                 status="error",
             )
-        return ToolResultBlock(call_id=call.call_id, name=call.name, content=content)
+        if isinstance(output, str):
+            output = ToolOutput(content=output)
+        return ToolResultBlock(
+            call_id=call.call_id,
+            name=call.name,
+            content=output.content,
+            is_error=output.is_error,
+            status="error" if output.is_error else "ok",
+            truncated=output.truncated,
+        )
 
     def finish_turn(self, assistant: Message | None) -> TurnResult:
         """Post-turn hook for reporting the outcome to the caller."""

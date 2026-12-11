@@ -1,10 +1,18 @@
 from collections.abc import Sequence
+from unicodedata import category
 
 from rich.console import Console
 from rich.text import Text
 
 from mini_agent.observability.logger import SecretMasker
 from mini_agent.schema.message import Message, ToolResultBlock, ToolUseBlock
+
+
+def _visible(text: str) -> str:
+    return "".join(
+        repr(char)[1:-1] if char not in "\n\t" and category(char) in {"Cc", "Cf"} else char
+        for char in text
+    )
 
 
 class TerminalRenderer:
@@ -15,18 +23,18 @@ class TerminalRenderer:
         self._text_active = False
 
     def status(self, message: str, *, style: str = "dim") -> None:
-        self.console.print(Text(self.masker.mask(message), style=style))
+        self.console.print(Text(_visible(self.masker.mask(message)), style=style))
 
     def text(self, delta: str) -> None:
         if not self._text_active:
             self.console.print(Text("assistant> ", style="bold cyan"), end="")
             self._text_active = True
         safe, self._pending = self.masker.split_stream(self._pending + delta)
-        self.console.print(Text(safe), end="", soft_wrap=True)
+        self.console.print(Text(_visible(safe)), end="", soft_wrap=True)
 
     def finish_text(self) -> None:
         if self._text_active:
-            self.console.print(Text(self.masker.mask(self._pending)), soft_wrap=True)
+            self.console.print(Text(_visible(self.masker.mask(self._pending))), soft_wrap=True)
             self._pending = ""
             self._text_active = False
 
@@ -38,6 +46,10 @@ class TerminalRenderer:
     def tool_result(self, result: ToolResultBlock) -> None:
         summary = self._summary(result.content)
         self.status(f"result> {result.name} [{result.status}] {summary}", style="yellow")
+
+    def action_preview(self, preview: str) -> None:
+        self.finish_text()
+        self.console.print(Text(_visible(self.masker.mask(preview))), soft_wrap=True)
 
     def usage(self, messages: Sequence[Message], *, failed: bool = False) -> None:
         assistant = [message for message in messages if message.role == "assistant"]

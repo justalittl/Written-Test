@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     openai_include_usage: bool = True
     timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
     max_retries: int = Field(default=3, ge=0)
+    max_tool_output_lines: int = Field(default=200, ge=1)
+    max_tool_output_bytes: int = Field(default=12 * 1024, ge=1)
     log_path: Path = Path("logs/mini-agent.jsonl")
 
     @classmethod

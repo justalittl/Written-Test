@@ -1,8 +1,9 @@
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 ArgsT = TypeVar("ArgsT", bound=BaseModel)
 
@@ -15,6 +16,23 @@ class ToolSpec(BaseModel):
 
 class ToolError(Exception):
     """An expected tool failure that can be reported to the model."""
+
+
+class ToolArguments(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+@dataclass(frozen=True)
+class ToolOutput:
+    content: str
+    is_error: bool = False
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class PreparedAction:
+    preview: str
+    execute: Callable[[], Awaitable[str | ToolOutput]]
 
 
 class BaseTool(ABC, Generic[ArgsT]):
@@ -30,8 +48,18 @@ class BaseTool(ABC, Generic[ArgsT]):
         )
 
     @abstractmethod
-    async def run(self, arguments: ArgsT) -> str:
+    async def run(self, arguments: ArgsT) -> str | ToolOutput:
         """Execute with validated arguments and return content for the model."""
+
+
+class ConfirmedTool(BaseTool[ArgsT]):
+    @abstractmethod
+    async def prepare(self, arguments: ArgsT) -> PreparedAction:
+        """Describe an action without changing the workspace or launching a command."""
+
+    async def run(self, arguments: ArgsT) -> str | ToolOutput:
+        action = await self.prepare(arguments)
+        return await action.execute()
 
 
 class ToolRegistry:
