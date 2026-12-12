@@ -3,8 +3,8 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from itertools import repeat
 from pathlib import Path
 from threading import Thread
@@ -16,7 +16,8 @@ import typer
 
 from mini_agent.agent.loop import AgentRunner, await_or_cancel
 from mini_agent.config import (
-    ConfigError, Settings, load_settings, mask_key_preview, needs_deepseek_setup, save_deepseek_env,
+    ConfigError, Settings, load_settings, mask_key_preview, model_keys, needs_deepseek_setup,
+    save_deepseek_env, switched_settings,
 )
 from mini_agent.context.session import SessionError, SessionJournal
 from mini_agent.observability.logger import JsonlLogger, LoggedProvider, SecretMasker
@@ -165,7 +166,7 @@ async def open_provider(settings: Settings) -> AsyncIterator[BaseProvider]:
 
 async def repl(
     runner: AgentRunner, renderer: TerminalRenderer, terminal: _TerminalInput, interrupts: _Interrupts,
-    *, provider_name: str = "mock",
+    *, provider_name: str, switch_model: Callable[[str], Awaitable[Settings]],
 ) -> None:
     while not interrupts.exit.is_set():
         try:
@@ -179,6 +180,16 @@ async def repl(
         if prompt == "/exit":
             return
         if not prompt:
+            continue
+        command, *args = prompt.split(maxsplit=1)
+        if command == "/model":
+            try:
+                selected = await switch_model(args[0] if args else "")
+            except ConfigError as error:
+                renderer.status(str(error), style="red")
+            else:
+                provider_name = selected.provider
+                renderer.status(f"Switched to {provider_name}:{selected.model}.")
             continue
 
         start = len(runner.history)
@@ -212,8 +223,11 @@ async def repl(
 
 async def run_session(
     settings: Settings, max_steps: int | None, sandbox: WorkspaceSandbox, yes: bool, resume: str | None = None,
+    *, env_path: Path = Path(".env"),
 ) -> None:
+    keys = model_keys(env_path)
     secrets = [settings.api_key.get_secret_value()] if settings.api_key else []
+    secrets.extend(key.get_secret_value() for key in keys.values())
     masker = SecretMasker.from_environment(secrets)
     renderer = TerminalRenderer(masker)
     terminal = _TerminalInput()
@@ -249,12 +263,29 @@ async def run_session(
     previous_handler = signal.signal(signal.SIGINT, lambda *_: interrupts.loop.call_soon_threadsafe(interrupts.receive))
     try:
         with SessionJournal(Path(".sessions"), resume, masker=masker) as journal:
-            async with open_provider(settings) as provider:
-                logged = LoggedProvider(
-                    provider, JsonlLogger(settings.log_path, masker), name=settings.provider, model=settings.model,
-                )
+            async with AsyncExitStack() as active:
+                logger = JsonlLogger(settings.log_path, masker)
+                policy = RetryPolicy(max_retries=settings.max_retries)
+
+                async def activate(profile: Settings) -> BaseProvider:
+                    # Acquire the next client before releasing the current one.
+                    async with AsyncExitStack() as pending:
+                        try:
+                            provider = await pending.enter_async_context(open_provider(profile))
+                        except (ValueError, OSError, openai.OpenAIError, anthropic.AnthropicError, ProviderError):
+                            raise ConfigError("Could not initialize the model client. Check its configuration.") from None
+                        await active.aclose()
+                        active.push_async_callback(pending.pop_all().aclose)
+                    logged = LoggedProvider(provider, logger, name=profile.provider, model=profile.model)
+                    return RetryingProvider(logged, policy)
+
+                async def switch_model(target: str) -> Settings:
+                    profile = switched_settings(settings, keys, target)
+                    runner.provider = await activate(profile)
+                    return profile
+
                 runner = AgentRunner(
-                    RetryingProvider(logged, RetryPolicy(max_retries=settings.max_retries)),
+                    await activate(settings),
                     registry,
                     max_steps=max_steps if max_steps is not None else settings.max_steps,
                     context_window=settings.context_window,
@@ -266,8 +297,11 @@ async def run_session(
                     settings.provider
                 ]
                 renderer.status(f"{name} provider ready. Enter /exit to quit.")
+                renderer.status("Switch models with /model openai:<model> or /model anthropic:<model>.")
                 renderer.status(f"Session ID: {journal.id}")
-                await repl(runner, renderer, terminal, interrupts, provider_name=settings.provider)
+                await repl(
+                    runner, renderer, terminal, interrupts, provider_name=settings.provider, switch_model=switch_model,
+                )
     finally:
         signal.signal(signal.SIGINT, previous_handler)
 
@@ -302,8 +336,8 @@ def run(
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
     try:
-        asyncio.run(run_session(settings, max_steps, sandbox, yes, resume))
-    except SessionError as error:
+        asyncio.run(run_session(settings, max_steps, sandbox, yes, resume, env_path=env_file))
+    except (SessionError, ConfigError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
 

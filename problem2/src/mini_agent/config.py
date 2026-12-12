@@ -111,6 +111,34 @@ def load_settings(config_path: Path | None, *, env_path: Path = Path(".env")) ->
         raise ConfigError("Could not load settings from .env or the environment.") from None
 
 
+def model_keys(env_path: Path) -> dict[str, SecretStr]:
+    """Snapshot vendor credentials for switching and masking before the first turn."""
+    try:
+        values = dotenv_values(env_path, encoding="utf-8") if env_path.is_file() else {}
+    except (OSError, ValueError):
+        raise ConfigError("Could not read the .env file.") from None
+    keys = {}
+    for provider, variable in _PROVIDER_KEYS.items():
+        value = (os.environ.get(variable) or values.get(variable) or "").strip()
+        if value and value.lower() not in _PLACEHOLDERS:
+            keys[provider] = SecretStr(value)
+    return keys
+
+
+def switched_settings(initial: Settings, keys: dict[str, SecretStr], target: str) -> Settings:
+    provider, _, model = target.partition(":")
+    if provider not in {"openai", "anthropic"} or not model or any(c.isspace() for c in model):
+        raise ConfigError("Usage: /model openai:<model> or /model anthropic:<model>")
+    if provider == initial.provider:
+        return initial.model_copy(update={"model": model})
+    if provider not in keys:
+        raise ConfigError(f"Set {_PROVIDER_KEYS[provider]} before switching to {provider}.")
+    # Generic key and custom URL belong only to the startup provider.
+    return initial.model_copy(update={
+        "provider": provider, "model": model, "api_key": keys[provider], "base_url": None,
+    })
+
+
 def needs_deepseek_setup(config_path: Path | None, env_path: Path = Path(".env")) -> bool:
     environment = {name.upper(): value for name, value in os.environ.items()}
     if config_path is not None or environment.get("MINI_AGENT_PROVIDER", "").strip():

@@ -1,9 +1,9 @@
 import asyncio
+import codecs
 import io
 import os
 import re
 import stat
-from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import unified_diff
 from fnmatch import fnmatch
@@ -92,7 +92,7 @@ class ListFilesTool(BaseTool[ListFilesArguments]):
 
 class ReadFileTool(BaseTool[ReadFileArguments]):
     name = "read_file"
-    description = "Read UTF-8 workspace text with line numbers, optionally within an inclusive line range."
+    description = "Read UTF-8 or GBK workspace text with line numbers, optionally within an inclusive line range."
     args_model = ReadFileArguments
 
     def __init__(self, sandbox: WorkspaceSandbox, limits: OutputLimits = OutputLimits()) -> None:
@@ -104,14 +104,27 @@ class ReadFileTool(BaseTool[ReadFileArguments]):
 
     def _read(self, arguments: ReadFileArguments) -> ToolOutput:
         path = self.sandbox.resolve_path(arguments.path)
+        with self.sandbox.open_file(path) as file:
+            has_bom = file.read(len(codecs.BOM_UTF8)) == codecs.BOM_UTF8
+            file.seek(0)
+            with io.TextIOWrapper(file, encoding="utf-8-sig") as lines:
+                try:
+                    return self._read_lines(lines, arguments)
+                except UnicodeDecodeError:
+                    if has_bom:
+                        raise
+        # Discard the partial UTF-8 output and restart with the same line/byte limits.
+        with self.sandbox.open_file(path) as file, io.TextIOWrapper(file, encoding="gbk") as lines:
+            return self._read_lines(lines, arguments)
+
+    def _read_lines(self, lines: io.TextIOWrapper, arguments: ReadFileArguments) -> ToolOutput:
         output = OutputBuffer(self.limits)
-        with self.sandbox.open_file(path) as file, io.TextIOWrapper(file, encoding="utf-8") as lines:
-            for number, line in enumerate(lines, start=1):
-                if number >= arguments.start_line:
-                    text = line.removesuffix("\n")
-                    output.append_line(f"{number}: {text}")
-                if number == arguments.end_line:
-                    break
+        for number, line in enumerate(lines, start=1):
+            if number >= arguments.start_line:
+                text = line.removesuffix("\n")
+                output.append_line(f"{number}: {text}")
+            if number == arguments.end_line:
+                break
         return output.render()
 
 
@@ -144,7 +157,7 @@ class GrepTool(BaseTool[GrepArguments]):
         for path in files:
             label = path.relative_to(self.sandbox.root).as_posix()
             try:
-                with self.sandbox.open_file(path) as file, io.TextIOWrapper(file, encoding="utf-8") as lines:
+                with self.sandbox.open_file(path) as file, io.TextIOWrapper(file, encoding="utf-8-sig") as lines:
                     for number, line in enumerate(lines, start=1):
                         text = line.removesuffix("\n")
                         if "\x00" in text:
@@ -174,19 +187,63 @@ def _snapshot(path: Path, fd: int | None) -> _Snapshot | None:
         return None
 
 
-def _diff(before: _Snapshot | None, after: str, label: str) -> str:
-    old = ""
-    note = ""
-    if before is not None:
+def _decode_edit(content: bytes) -> tuple[str, str]:
+    if b"\x00" in content:
+        raise ToolError("Cannot edit a binary or unsupported text file.")
+    encodings = ("utf-8-sig",) if content.startswith(codecs.BOM_UTF8) else ("utf-8", "gbk")
+    for encoding in encodings:
         try:
-            old = before.content.decode("utf-8")
-        except UnicodeDecodeError:
-            note = f"Replace {len(before.content)} bytes of non-UTF-8 content.\n"
-    lines = unified_diff(
-        old.splitlines(keepends=True), after.splitlines(keepends=True),
-        fromfile=f"a/{label}" if before is not None else "/dev/null", tofile=f"b/{label}",
+            text = content.decode(encoding)
+            if text.encode(encoding) == content:
+                return text, encoding
+        except UnicodeError:
+            continue
+    raise ToolError("Cannot decode the file losslessly as UTF-8 or GBK.")
+
+
+def _edit_text(text: str, arguments: EditFileArguments) -> str:
+    # read_file presents logical newlines. Match them against the original text
+    # so that no bytes outside the selected span need newline conversion.
+    logical = text.replace("\r\n", "\n")
+    needle = arguments.old_string.replace("\r\n", "\n")
+    start = logical.find(needle)
+    if start < 0:
+        raise ToolError("old_string was not found in the file.")
+    if logical.find(needle, start + 1) >= 0:
+        raise ToolError("old_string matches multiple locations in the file.")
+
+    end = start + len(needle)
+    for crlf in re.finditer("\r\n", text):
+        if crlf.start() >= end:
+            break
+        if crlf.start() < start:
+            start += 1
+        end += 1
+
+    lines = arguments.new_string.replace("\r\n", "\n").split("\n")
+    endings = re.findall(r"\r?\n", text[start:end])
+    # Reuse the matched line endings in order. Extra lines inherit the local style.
+    if endings:
+        fallback = endings[-1]
+    else:
+        next_break = text.find("\n", end)
+        if next_break < 0:
+            next_break = text.rfind("\n", 0, start)
+        if next_break < 0:
+            return text[:start] + arguments.new_string + text[end:]
+        fallback = "\r\n" if next_break > 0 and text[next_break - 1] == "\r" else "\n"
+    replacement = lines[0] + "".join(
+        (endings[i] if i < len(endings) else fallback) + line for i, line in enumerate(lines[1:])
     )
-    return note + "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
+    return text[:start] + replacement + text[end:]
+
+
+def _diff(old: str | None, after: str, label: str) -> str:
+    lines = unified_diff(
+        (old or "").splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile=f"a/{label}" if old is not None else "/dev/null", tofile=f"b/{label}",
+    )
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
 def _replace(path: Path, fd: int | None, content: bytes, before: _Snapshot | None) -> None:
@@ -213,10 +270,8 @@ def _replace(path: Path, fd: int | None, content: bytes, before: _Snapshot | Non
             pass
 
 
-def _prepare_change(
-    sandbox: WorkspaceSandbox, user_path: str, operation: str,
-    update: Callable[[_Snapshot | None], str],
-) -> PreparedAction:
+def _prepare_change(sandbox: WorkspaceSandbox, arguments: WriteFileArguments | EditFileArguments) -> PreparedAction:
+    user_path = arguments.path
     target = sandbox.resolve_path(user_path)
     if target == sandbox.root:
         raise ToolError("The workspace root is a directory.")
@@ -225,10 +280,28 @@ def _prepare_change(
             before = _snapshot(target, fd)
     except FileNotFoundError:
         before = None
-    after = update(before)
-    content = after.encode("utf-8")
+    note = ""
+    if isinstance(arguments, EditFileArguments):
+        operation = "Edit"
+        if before is None:
+            raise ToolError(f"File does not exist: {user_path}")
+        old, encoding = _decode_edit(before.content)
+        after = _edit_text(old, arguments)
+        try:
+            content = after.encode(encoding)
+        except UnicodeEncodeError:
+            raise ToolError(f"Replacement cannot be encoded as {encoding.upper()}. File unchanged.") from None
+    else:
+        operation = "Write"
+        after = arguments.content
+        content = after.encode("utf-8")
+        try:
+            old = before.content.decode("utf-8") if before is not None else None
+        except UnicodeDecodeError:
+            old = ""
+            note = f"Replace {len(before.content)} bytes of non-UTF-8 content.\n"
     label = target.relative_to(sandbox.root).as_posix()
-    diff = _diff(before, after, label)
+    diff = note + _diff(old, after, label)
     preview = f"{operation} {target}\n{diff}" if diff else f"{operation} {target} (no text changes)"
 
     def apply() -> str:
@@ -255,29 +328,16 @@ class WriteFileTool(ConfirmedTool[WriteFileArguments]):
         self.sandbox = sandbox
 
     async def prepare(self, arguments: WriteFileArguments) -> PreparedAction:
-        return await asyncio.to_thread(
-            _prepare_change, self.sandbox, arguments.path, "Write", lambda _: arguments.content,
-        )
+        return await asyncio.to_thread(_prepare_change, self.sandbox, arguments)
 
 
 class EditFileTool(ConfirmedTool[EditFileArguments]):
     name = "edit_file"
-    description = "Replace one exact occurrence of text in a workspace file."
+    description = "Replace one exact occurrence in UTF-8 or GBK text, preserving BOM and local line endings."
     args_model = EditFileArguments
 
     def __init__(self, sandbox: WorkspaceSandbox) -> None:
         self.sandbox = sandbox
 
     async def prepare(self, arguments: EditFileArguments) -> PreparedAction:
-        def replace_text(before: _Snapshot | None) -> str:
-            if before is None:
-                raise ToolError(f"File does not exist: {arguments.path}")
-            text = before.content.decode("utf-8")
-            position = text.find(arguments.old_string)
-            if position < 0:
-                raise ToolError("old_string was not found in the file.")
-            if text.find(arguments.old_string, position + 1) >= 0:
-                raise ToolError("old_string matches multiple locations in the file.")
-            return text.replace(arguments.old_string, arguments.new_string, 1)
-
-        return await asyncio.to_thread(_prepare_change, self.sandbox, arguments.path, "Edit", replace_text)
+        return await asyncio.to_thread(_prepare_change, self.sandbox, arguments)
