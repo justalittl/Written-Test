@@ -13,8 +13,10 @@ from mini_agent.schema.message import Message, ToolUseBlock
 from mini_agent.tools.base import ToolSpec
 
 _REDACTED = "[REDACTED]"
-_KEY_PATTERN = r"sk-[A-Za-z0-9_-]+"
-_KEY_SUFFIX = re.compile(r"(?:sk-[A-Za-z0-9_-]*|sk|s)\Z")
+_KEY_PATTERN = r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]+"
+# Keep one preceding identifier character so a chunk boundary cannot turn
+# "task-list" into a standalone "sk-list". Configured keys always match literally.
+_KEY_SUFFIX = re.compile(r"(?:[A-Za-z0-9_]?(?:sk-[A-Za-z0-9_-]*|sk|s)|[A-Za-z0-9_])\Z")
 
 
 class SecretMasker:

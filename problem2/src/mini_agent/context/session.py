@@ -20,10 +20,10 @@ class SessionError(Exception):
     """The saved session could not be safely read or updated."""
 
 
-def cancelled_result(call: ToolUseBlock) -> ToolResultBlock:
+def cancelled_result(call: ToolUseBlock, *, content: str = _CANCELLED) -> ToolResultBlock:
     return ToolResultBlock(
         call_id=call.call_id, name=call.name, status="cancelled", is_error=True,
-        content=_CANCELLED,
+        content=content,
     )
 
 
@@ -189,7 +189,12 @@ def reconcile_session(journal: SessionJournal) -> list[Message]:
     repairs: list[ToolResultBlock] = []
     marker = None
     if batch is not None:
-        repairs = [cancelled_result(call) for call in expected[len(results):]]
+        missing = expected[len(results):]
+        # Execution is sequential. Only the first unrecorded call could have run.
+        repairs = [cancelled_result(
+            missing[0], content="Session interrupted. This call may have started. Check the workspace before retrying.",
+        )]
+        repairs.extend(cancelled_result(call, content="Session interrupted before execution.") for call in missing[1:])
         history.append(result_message(batch, [*results, *repairs]))
         marker = Message(role="assistant", status="interrupted", blocks=[TextBlock(text=(
             "[session interrupted] The first call with a missing result may have started. "

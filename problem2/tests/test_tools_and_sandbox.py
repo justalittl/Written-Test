@@ -122,6 +122,20 @@ async def test_list_and_grep_skip_ignored_directories_and_links(sandbox, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_grep_overflow_is_reported_and_model_can_retry(sandbox):
+    provider = MockProvider([
+        [ready("grep", {"pattern": "a{9999999999}"}), MessageDone()],
+        [ready("grep", {"pattern": "a"}, call_id="fixed"), MessageDone()],
+        [TextDelta(text="Done"), MessageDone()],
+    ])
+    runner = AgentRunner(provider, ToolRegistry([GrepTool(sandbox)]))
+    assert (await runner.run_turn("Search")).text == "Done"
+    error = provider.requests[1].messages[-1].tool_results[0]
+    assert error.is_error and "Invalid regular expression" in error.content
+    assert provider.requests[2].messages[-1].tool_results[0].status == "ok"
+
+
+@pytest.mark.asyncio
 async def test_read_file_uses_inclusive_lines_and_reports_truncation(sandbox):
     (sandbox.root / "text.txt").write_bytes("第一行\r\n第二行\n第三行".encode())
     reader = ReadFileTool(sandbox)

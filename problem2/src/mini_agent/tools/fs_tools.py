@@ -143,7 +143,7 @@ class GrepTool(BaseTool[GrepArguments]):
     def _grep(self, arguments: GrepArguments) -> ToolOutput:
         try:
             regex = re.compile(arguments.pattern)
-        except re.error as error:
+        except (re.error, OverflowError, RecursionError, ValueError) as error:
             raise ToolError(f"Invalid regular expression: {error}") from None
 
         base = self.sandbox.resolve_path(arguments.path)

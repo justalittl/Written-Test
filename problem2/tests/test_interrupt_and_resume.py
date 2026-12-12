@@ -38,12 +38,18 @@ def echo_batch():
     ]
 
 
-def assert_cancelled_batch(history):
+def assert_cancelled_batch(history, *, crashed=False):
     results = next(message.tool_results for message in history if message.tool_results)
     assert [block.call_id for block in results] == ["call-0", "call-1", "call-2"]
     assert [block.status for block in results] == ["ok", "cancelled", "cancelled"]
     assert results[0].content == "first"
-    assert all(block.is_error and block.content == "Cancelled by user before execution." for block in results[1:])
+    assert all(block.is_error for block in results[1:])
+    if crashed:
+        assert "may have started" in results[1].content
+        assert results[2].content == "Session interrupted before execution."
+    else:
+        assert results[1].content == "Cancelled by user before execution."
+        assert results[2].content == "Cancelled by user before execution."
     canonical = sanitize_history(history)
     openai = to_openai_messages(canonical)
     assert [m["tool_call_id"] for m in openai if m["role"] == "tool"] == ["call-0", "call-1", "call-2"]
@@ -163,14 +169,14 @@ async def test_crash_repair_keeps_fsynced_results_trims_torn_tail_and_resumes(tm
 
     provider = MockProvider([[TextDelta(text="Resumed successfully."), MessageDone()]])
     with SessionJournal(directory, session_id) as journal:
-        assert_cancelled_batch(journal.history)
+        assert_cancelled_batch(journal.history, crashed=True)
         assert journal.history[-1].status == "interrupted"
         assert "Check the workspace" in journal.history[-1].text
         records = [json.loads(line) for line in path.read_bytes().splitlines()]
         assert [record["type"] for record in records].count("tool_result") == 3
         runner = AgentRunner(provider, session=journal)
         assert (await runner.run_turn("Check the recovered history")).text == "Resumed successfully."
-        assert_cancelled_batch(provider.requests[0].messages)
+        assert_cancelled_batch(provider.requests[0].messages, crashed=True)
     before = path.read_bytes()
     with SessionJournal(directory, session_id) as journal:
         assert journal.history[-1].text == "Resumed successfully."
@@ -180,7 +186,7 @@ async def test_crash_repair_keeps_fsynced_results_trims_torn_tail_and_resumes(tm
 def test_session_files_are_private_and_mask_secrets_and_handle_unfinished_text(tmp_path):
     directory = tmp_path / ".sessions"
     with SessionJournal(directory, masker=SecretMasker(["local-secret"])) as journal:
-        journal.append_message(Message(role="user", blocks=[TextBlock(text="Sensitive local-secret")]))
+        journal.append_message(Message(role="user", blocks=[TextBlock(text="task-list.md flask-app.py local-secret")]))
         session_id = journal.id
         with pytest.raises(SessionError, match="lock"):
             SessionJournal(directory, session_id)
@@ -189,7 +195,7 @@ def test_session_files_are_private_and_mask_secrets_and_handle_unfinished_text(t
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     with SessionJournal(directory, session_id) as journal:
-        assert journal.history[0].text == "Sensitive [REDACTED]"
+        assert journal.history[0].text == "task-list.md flask-app.py [REDACTED]"
         assert journal.history[-1].status == "interrupted"
         assert "before the response finished" in journal.history[-1].text
     with pytest.raises(SessionError, match="Invalid session ID"):
@@ -276,7 +282,9 @@ async def test_shell_terminates_descendant_that_ignores_sigterm(tmp_path, interr
             event.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(work, timeout=5)
-            assert runner.history[-1].tool_results[0].status == "cancelled"
+            result = runner.history[-1].tool_results[0]
+            assert result.status == "cancelled" and result.is_error
+            assert "side effects" in result.content.lower() and "before execution" not in result.content
         else:
             output = await asyncio.wait_for(work, timeout=5)
             assert json.loads(output.content)["timed_out"]

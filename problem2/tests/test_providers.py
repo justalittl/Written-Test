@@ -334,6 +334,19 @@ async def test_cancel_event_interrupts_retry_delay():
     assert len(mock.requests) == 1
 
 
+def test_masking_preserves_filenames_across_stream_boundaries():
+    masker = SecretMasker(["sk-configured"])
+    text = "task-list.md flask-app.py prefixsk-configured and sk-test-token!"
+    expected = "task-list.md flask-app.py prefix[REDACTED] and [REDACTED]!"
+    assert masker.mask(text) == expected
+    rendered = io.StringIO()
+    renderer = TerminalRenderer(masker, Console(file=rendered, width=100))
+    for char in text:
+        renderer.text(char)
+    renderer.finish_text()
+    assert rendered.getvalue().strip() == "assistant> " + expected
+
+
 @pytest.mark.asyncio
 async def test_logs_each_attempt_and_masks_request_response_and_terminal(tmp_path, monkeypatch):
     known_key = 'private"value☃'

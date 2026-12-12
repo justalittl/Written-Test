@@ -61,6 +61,10 @@ class TurnResult:
     text: str
 
 
+class _ActionInterrupted(asyncio.CancelledError):
+    """Cancellation reached an approved action during execution."""
+
+
 class AgentRunner:
     def __init__(
         self,
@@ -182,7 +186,12 @@ class AgentRunner:
                     on_tool_result(result)
             if event.is_set():
                 raise asyncio.CancelledError
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
+            if isinstance(error, _ActionInterrupted):
+                remember(cancelled_result(
+                    calls[len(results)],
+                    content="Cancelled during execution. Side effects may have occurred. Check before retrying.",
+                ))
             for call in calls[len(results):]:
                 remember(cancelled_result(call))
             self.history.extend((assistant, result_message(assistant, results)))
@@ -236,7 +245,10 @@ class AgentRunner:
                     raise asyncio.CancelledError
                 # File mutations run in a thread and must report their actual result once started.
                 if action.interruptible:
-                    output = await await_or_cancel(action.execute(), event)
+                    try:
+                        output = await await_or_cancel(action.execute(), event)
+                    except asyncio.CancelledError as error:
+                        raise _ActionInterrupted from error
                 else:
                     output = await action.execute()
             else:

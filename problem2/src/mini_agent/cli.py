@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import signal
+import stat
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -45,10 +46,19 @@ class _TerminalInput:
     async def read(self, prompt: str) -> str:
         typer.echo(prompt, nl=False)
         stdin = sys.stdin
-        if stdin.isatty() and hasattr(stdin, "fileno"):
-            if os.name == "nt":
-                return await self._read_windows()
-            return await self._read_posix(stdin.fileno(), stdin.encoding or "utf-8")
+        if os.name == "nt" and stdin.isatty():
+            return await self._read_windows()
+        if os.name == "posix":
+            # A blocked input() thread can hold stdin's lock at interpreter shutdown.
+            # Use cancellable readiness notifications for terminals and pipes.
+            try:
+                fd = stdin.fileno()
+                mode = os.fstat(fd).st_mode
+            except (AttributeError, OSError, ValueError):
+                pass  # In-memory input streams have no file descriptor.
+            else:
+                if stdin.isatty() or stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+                    return await self._read_posix(fd, stdin.encoding or "utf-8")
         return await self._read_pipe()
 
     async def _read_posix(self, fd: int, encoding: str) -> str:
