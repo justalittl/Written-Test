@@ -14,6 +14,7 @@ from mini_agent.tools.base import ToolSpec
 
 DEFAULT_CONTEXT_WINDOW = 128_000
 _RECENT_TURNS = 3
+_MAX_REFINEMENTS = 3
 _TRUNCATION_NOTE = re.compile(r"\[输出已截断，共 \d+ 行[^\]\n]*\]")
 _COMPACTED_NOTICE = "[Earlier tool output compacted; re-run tool if full content is needed]"
 _SUMMARY_INSTRUCTIONS = (
@@ -193,12 +194,11 @@ def _fold_result(result: ToolResultBlock, call: ToolUseBlock) -> ToolResultBlock
     return result.model_copy(update={"content": content, "compacted": True})
 
 
-def _fold_older_results(
+def _fold_results(
     messages: tuple[Message, ...], eligible: Sequence[Message], tokens: int, limit: int,
-) -> tuple[tuple[Message, ...], int]:
+) -> tuple[Message, ...]:
     eligible_ids = {message.id for message in eligible if message.tool_results}
     folded = list(messages)
-    minimum_size = min(256, max(32, limit // 8))
     for index, message in enumerate(messages):
         if tokens <= limit:
             break
@@ -210,7 +210,7 @@ def _fold_older_results(
             if tokens <= limit:
                 break
             original_size = _text_tokens(_model_content(result))
-            if result.compacted or original_size < minimum_size:
+            if result.compacted:
                 continue
             replacement = _fold_result(result, calls[result.call_id])
             savings = original_size - _text_tokens(_model_content(replacement))
@@ -218,7 +218,7 @@ def _fold_older_results(
                 blocks[offset] = replacement
                 tokens -= savings
         folded[index] = message.model_copy(update={"blocks": blocks})
-    return tuple(folded), tokens
+    return tuple(folded)
 
 
 class ConversationSummary(BaseModel):
@@ -283,15 +283,37 @@ def _merge_summaries(*summaries: ConversationSummary) -> ConversationSummary:
     )
 
 
+def _summary_message(summary: ConversationSummary) -> Message:
+    return Message(role="user", blocks=[
+        TextBlock(text="[Earlier conversation summary]\n" + summary.model_dump_json()),
+    ])
+
+
+def _preserves_facts(original: ConversationSummary, shorter: ConversationSummary) -> bool:
+    return (
+        all(goal in shorter.user_goals for goal in original.user_goals)
+        and original.changed_files.keys() == shorter.changed_files.keys()
+        and all(detail.strip() for detail in shorter.changed_files.values())
+        and (not original.pending_tasks or any(item.strip() for item in shorter.pending_tasks))
+        and (not original.errors or any(item.strip() for item in shorter.errors))
+    )
+
+
 def _summary_request(
-    older: Sequence[Message], previous: ConversationSummary | None,
+    older: Sequence[Message], previous: ConversationSummary | None, *, target_tokens: int | None = None,
 ) -> tuple[Message, ...]:
     transcript = [{"role": message.role, "blocks": [
         block.model_dump(mode="json", exclude={"parsed_args"}) for block in message.blocks
     ]} for message in isolate_tool_data(older)]
     data = {"prior_summary": previous.model_dump() if previous else None, "earlier_messages": transcript}
+    instructions = _SUMMARY_INSTRUCTIONS
+    if target_tokens is not None:
+        instructions += (
+            f" Shorten prior_summary to at most {target_tokens} tokens. Keep user_goals verbatim, "
+            "retain every changed file path, pending task and key error. Remove redundant detail."
+        )
     return sanitize_history((
-        Message(role="system", blocks=[TextBlock(text=_SUMMARY_INSTRUCTIONS)]),
+        Message(role="system", blocks=[TextBlock(text=instructions)]),
         Message(role="user", blocks=[TextBlock(text=_json(data))]),
     ))
 
@@ -345,6 +367,7 @@ class ContextManager:
     def __init__(self, context_window: int = DEFAULT_CONTEXT_WINDOW, *, threshold: float = 0.8) -> None:
         if context_window < 1 or not 0 < threshold <= 1:
             raise ValueError("Context window and threshold must be positive, with threshold at most 1.")
+        self.context_window = context_window
         self.limit = max(1, int(context_window * threshold))
         self._archive: _Archive | None = None
 
@@ -365,35 +388,107 @@ class ContextManager:
         offset = len(previous.turns) if previous else 0
         active = sanitize_history((*systems, previous.message, *_flatten(turns[offset:]))) if previous else messages
 
-        # 检查上下文是否超限制
+        # Prefer folding older results before touching the latest turns.
         tokens = estimate_tokens(active, tools)
         if tokens <= self.limit:
             return PreparedContext(active)
 
-        # 一阶段折叠
         new_older = earlier[offset:]
-        eligible = _flatten(new_older) if earlier else _flatten(turns)
-        folded, tokens = _fold_older_results(active, eligible, tokens, self.limit)
-        if tokens <= self.limit or not new_older:
-            return PreparedContext(sanitize_history(folded))
+        usage: list[TokenUsage | None] = []
+        if new_older:
+            eligible = _flatten(new_older)
+            folded = _fold_results(active, eligible, tokens, self.limit)
+            if estimate_tokens(folded, tools) <= self.limit:
+                return PreparedContext(sanitize_history(folded))
+            eligible_ids = {message.id for message in eligible}
+            source = [message for message in folded if message.id in eligible_ids]
+            summary = await self._summarize(source, new_older, provider, cancel_event, usage)
+            self._archive = _Archive(keys, summary, _summary_message(summary))
+            active = sanitize_history((*systems, self._archive.message, *_flatten(turns[-_RECENT_TURNS:])))
 
-        # 二阶段折叠
-        eligible_ids = {message.id for message in eligible}
-        source = [message for message in folded if message.id in eligible_ids]
-        usage: tuple[TokenUsage | None, ...] = ()
+        # Both fresh and cached summaries can leave too little room for recent tools.
+        tokens = estimate_tokens(active, tools)
+        if tokens > self.limit:
+            active = _fold_results(active, active, tokens, self.limit)
+            tokens = estimate_tokens(active, tools)
+
+        if tokens > self.limit:
+            active = await self._refine(active, turns[-_RECENT_TURNS:], tools, provider, cancel_event, usage)
+        return PreparedContext(sanitize_history(active), tuple(usage))
+
+    async def _refine(
+        self, active: tuple[Message, ...], recent: Sequence[Turn], tools: Sequence[ToolSpec],
+        provider: BaseProvider, cancel_event: asyncio.Event, usage: list[TokenUsage | None],
+    ) -> tuple[Message, ...]:
+        completed = {turn[-1][-1].id: turn[0][0] for turn in recent[:-1]}
+        tokens = estimate_tokens(active, tools)
+        for _ in range(_MAX_REFINEMENTS):
+            if tokens <= self.limit:
+                break
+            if cancel_event.is_set():
+                raise asyncio.CancelledError
+            archive = self._archive
+            index = active.index(archive.message) if archive else 0
+            remaining = estimate_tokens((*active[:index], *active[index + 1:]), tools) if archive else tokens
+            # When the protected turns alone exceed the window, shortening the
+            # archive cannot solve it. Keep the questions, tool pairs and current
+            # turn intact and summarize a completed answer in its original slot.
+            if remaining > self.context_window:
+                answers = sorted(
+                    (m for m in active if m.id in completed and m.role == "assistant"
+                     and m.status == "complete" and not m.tool_calls and m.text),
+                    key=lambda m: _text_tokens(m.text), reverse=True,
+                )
+                for answer in answers:
+                    request = _summary_request((completed[answer.id], answer), None)
+                    if estimate_tokens(request) <= self.context_window:
+                        index = active.index(answer)
+                        break
+                else:
+                    break
+            elif archive:
+                target = self.limit if remaining < self.limit else self.context_window
+                if tokens <= target:
+                    break
+                request = _summary_request((), archive.summary, target_tokens=target - remaining)
+                if estimate_tokens(request) > self.context_window:
+                    break
+            else:
+                break
+            shorter, reported = await _request_summary(provider, request, cancel_event)
+            usage.append(reported)
+            if shorter is None:
+                break
+            original = active[index]
+            if archive and original is archive.message:
+                if not _preserves_facts(archive.summary, shorter):
+                    break
+                message = _summary_message(shorter)
+            else:
+                if not shorter.user_goals:
+                    break
+                message = original.model_copy(update={"blocks": _summary_message(shorter).blocks})
+            candidate = sanitize_history((*active[:index], message, *active[index + 1:]))
+            size = estimate_tokens(candidate, tools)
+            if size >= tokens:
+                break
+            active, tokens = candidate, size
+            if archive and original is archive.message:
+                self._archive = _Archive(archive.turns, shorter, message)
+        return active
+
+    async def _summarize(
+        self, source: Sequence[Message], new_older: Sequence[Turn], provider: BaseProvider,
+        cancel_event: asyncio.Event, usage: list[TokenUsage | None],
+    ) -> ConversationSummary:
+        previous = self._archive
         summaries = [previous.summary] if previous else []
         if estimate_tokens(source) <= self.limit:
             request = _summary_request(source, previous.summary if previous else None)
             if estimate_tokens(request) <= self.limit:
                 generated, reported_usage = await _request_summary(provider, request, cancel_event)
-                usage = (reported_usage,)
+                usage.append(reported_usage)
                 if generated is not None:
                     summaries.append(generated)
         summaries.append(_observed_facts(new_older))
-        summary = _merge_summaries(*summaries)
-        archive_message = Message(role="user", blocks=[
-            TextBlock(text="[Earlier conversation summary]\n" + summary.model_dump_json()),
-        ])
-        prepared = sanitize_history((*systems, archive_message, *_flatten(turns[-_RECENT_TURNS:])))
-        self._archive = _Archive(keys, summary, archive_message)
-        return PreparedContext(prepared, usage)
+        return _merge_summaries(*summaries)

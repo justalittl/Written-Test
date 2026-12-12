@@ -37,13 +37,13 @@
   3. 解析成功后，规范化写入该条 `assistant` 消息的 `ToolUseBlock`（标记 `source="text_fallback"`），然后走与原生调用**完全一致**的流程：**Pydantic 参数校验 → 危险操作 `y/n` 确认 → 沙箱执行 → 回填 `ToolResultBlock`**；
   4. 规范化写入 `ToolUseBlock` 可保证后续回填的 `ToolResultBlock` 在 OpenAI / Anthropic 协议翻译时严格 1:1 配对，不触发 API 400 错误。
 
-### ADR-3：上下文溢出与压缩 —— **两级混合压缩 + 二级必留最新 3 轮对话（方案 A 强化版）**
+### ADR-3：上下文溢出与压缩 —— **两级混合压缩 + 优先保留最新 3 轮对话（方案 A 强化版）**
 - **源头截断**：单次工具输出超过上限（默认如 200 行或 12KB，可配置）时自动截断，并附带明确提示：`[输出已截断，共 N 行，可使用 read_file 指定行号范围继续读取]`。
 - **两级压缩触发**：每次请求 LLM 前估算 token 数，超过上下文窗口阈值（默认 80%）时按以下两级执行：
   1. **Level 1（轻量工具结果折叠，零额外 LLM 成本）**：优先折叠较早轮次中体积过大的 `ToolResultBlock` 正文（保留工具名、关键参数摘要、执行状态与截断提示），且**必须在折叠后的 `content` 文本中显式写入模型可见的压缩标记与重新读取提示**（`[<tool_name> <status> | compacted]` 与 `[Earlier tool output compacted; re-run tool if full content is needed]`），不能仅设置内部布尔字段 `compacted=True`（Provider 翻译时不透传内部元数据，否则模型会误以为原文只有折叠后的预览片段），同时不破坏 `tool_use` / `tool_result` 配对。
-  2. **Level 2（调用 LLM 生成结构化摘要，强制保留最新 3 轮完整对话）**：
+  2. **Level 2（调用 LLM 生成结构化摘要，优先保留最新 3 轮完整对话）**：
      - 若 Level 1 后仍超出阈值，按「用户对话轮次（User Turn，每轮包含该轮内全部完整的 `AtomicUnit`）」切分历史；
-     - **硬性约束：二级压缩时必须无损保留最新的 3 轮完整对话**（若当前总轮数 $\le 3$，则不丢弃任何一轮，仅依赖 Level 1 折叠与安全兜底，绝不切碎最新 3 轮）；
+     - **先保留最新 3 轮完整对话**。每次压缩后复算 token。若仍超阈值，复用 Level 1 折叠最近 3 轮的工具结果，再复用 Level 2 精简摘要。若最近 3 轮本身超出整个窗口，可原位总结已结束轮次的纯文本回复，保留用户原文和当前轮，不删除轮次或拆分工具组。每次请求最多额外精简 3 次，只有 token 数下降才接受结果。
      - 将更早的完整轮次交由当前 Provider（测试时可由 `MockProvider` 返回预设摘要，或提供确定性兜底摘要）压缩为结构化摘要消息，摘要中必须保留三类关键信息：
        - 用户原始任务目标；
        - 已经创建/修改过的文件列表及主要改动；
@@ -263,9 +263,9 @@ problem2/
   1. 实现统一单工具输出截断器（含总行数统计与“可用行号范围继续读取”提示）。
   2. 实现 Token 估算器与两级压缩管道（严格落实 **ADR-3**）：
      - 超 80% 窗口先做 Level 1 早期工具结果折叠，并在 `content` 中显式注入模型可见的压缩告知（`| compacted` + `[Earlier tool output compacted; re-run tool if full content is needed]`），保证 OpenAI / Anthropic 两条协议的模型都能感知结果已被压缩；
-     - 仍超限时做 Level 2 LLM 结构化摘要压缩（保留原始任务、已改文件、待办事项），并**强制保留最新的 3 轮完整对话**。
+     - 仍超限时做 Level 2 LLM 结构化摘要压缩（保留原始任务、已改文件、待办事项），并**优先保留最新的 3 轮完整对话，超限时按 ADR-3 复算和精简**。
   3. 实现 `split_into_atomic_units()` 与 `sanitize_history()`，确保任何切分点都不会把 `tool_use` 与对应的 `tool_result` 分开，并满足 OpenAI / Anthropic 双协议合法性。
-- **验收标准**：`uv run pytest tests/test_context_compaction.py` 全绿，必须包含专项单测：**“预算截断点刚好落在包含多个 `tool_use`/`tool_result` 的工具调用组中间”**、**“二级压缩后最新 3 轮对话完好保留且关键信息留存”**、以及压缩结果同时通过 OpenAI 与 Anthropic 协议翻译校验。
+- **验收标准**：`uv run pytest tests/test_context_compaction.py` 全绿，必须包含专项单测：**“预算截断点刚好落在包含多个 `tool_use`/`tool_result` 的工具调用组中间”**、**“二级压缩后优先保留最新 3 轮，复算超限时精简且关键信息留存”**、以及压缩结果同时通过 OpenAI 与 Anthropic 协议翻译校验。
 - **建议 Commit**：`feat(context): add two-level context compaction preserving last 3 turns and tool-call atomicity`
 
 #### Layer 4B：中断取消（Ctrl+C）、进程树清理与会话崩溃恢复

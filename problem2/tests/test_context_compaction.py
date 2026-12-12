@@ -197,6 +197,11 @@ async def test_level_two_summarizes_with_same_provider_and_reuses_archive():
             "pending_tasks": ["Write duplicate-job tests"], "errors": [],
         }, usage),
         summary_event({"user_goals": ["Recent task 0"], "changed_files": {}, "pending_tasks": [], "errors": []}),
+        summary_event({
+            "user_goals": ["Build a job worker with retries", "Recent task 0"],
+            "changed_files": {"src/worker.py": "Added worker, run = True."},
+            "pending_tasks": ["Write duplicate-job tests"], "errors": [],
+        }),
     ])
     manager = ContextManager(875)
 
@@ -221,7 +226,9 @@ async def test_level_two_summarizes_with_same_provider_and_reuses_archive():
     newest = turn("A new request", "Keep this latest information. " * 40)
     extended = await manager.prepare([*history, *newest], provider, (), asyncio.Event())
 
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == 3
+    assert "Shorten prior_summary" in provider.requests[2].messages[0].text
+    assert estimate_tokens(extended.messages) <= manager.context_window
     second_request = json.loads(provider.requests[1].messages[-1].text)
     assert second_request["prior_summary"]["user_goals"] == ["Build a job worker with retries"]
     assert second_request["earlier_messages"][0]["blocks"][0]["text"] == "Recent task 0"
@@ -331,3 +338,96 @@ def test_token_estimate_includes_tool_definitions_and_utf8():
     tool = ToolSpec(name="sample", description="Inspect data.", input_schema={"type": "object"})
     assert estimate_tokens([multibyte_message]) > estimate_tokens([ascii_message])
     assert estimate_tokens([multibyte_message], [tool]) > estimate_tokens([multibyte_message])
+
+
+@pytest.mark.asyncio
+async def test_new_and_cached_archives_fold_recent_results_only_as_needed():
+    old = turn("Original goal", "old detail " * 600)
+    first = call("first", "read_file", path="first.txt")
+    second = call("second", "grep", pattern="ok")
+    recent = [text("user", "Inspect"), *group([first, second], [
+        result(first, "detail " * 800), result(second, "ok " * 150),
+    ]), *turn("Check", "Done"), text("user", "Continue")]
+    manager = ContextManager(800)
+    provider = MockProvider([])
+    for _ in range(2):
+        prepared = await manager.prepare([*old, *recent], provider, (), asyncio.Event())
+        assert estimate_tokens(prepared.messages) <= manager.limit
+        assert read_archive(prepared.messages)["user_goals"] == ["Original goal"]
+        blocks = next(m.tool_results for m in prepared.messages if m.tool_results)
+        assert blocks[0].compacted and blocks[1] == recent[2].tool_results[1]
+        assert_protocol_pairs(prepared.messages, ["first", "second"])
+    assert not recent[2].tool_results[0].compacted
+    assert not provider.requests
+
+
+@pytest.mark.asyncio
+async def test_refines_until_under_budget_and_caches_best_summary():
+    history = [*turn("Goal", "old " * 340), *turn("A", "a" * 600),
+               *turn("B", "b" * 600), text("user", "C" * 540)]
+    manager = ContextManager(1000)
+    usage = TokenUsage(input_tokens=11, output_tokens=7)
+
+    def reply(length):
+        return summary_event({"user_goals": ["Goal"], "changed_files": {},
+                              "pending_tasks": ["fix " + "x" * length], "errors": []}, usage)
+
+    provider = MockProvider([reply(1000), reply(700), reply(10)])
+    prepared = await manager.prepare(history, provider, (), asyncio.Event())
+    assert prepared.summary_usage == (usage,) * 3
+    assert estimate_tokens(prepared.messages) <= manager.limit
+    assert prepared.messages[-5:] == tuple(history[-5:])
+    assert read_archive(prepared.messages)["pending_tasks"] == ["fix " + "x" * 10]
+    assert json.loads(provider.requests[2].messages[-1].text)["prior_summary"]["pending_tasks"] == ["fix " + "x" * 700]
+    again = await manager.prepare(history, provider, (), asyncio.Event())
+    assert again.messages == prepared.messages and not again.summary_usage
+    assert len(provider.requests) == 3
+
+
+@pytest.mark.parametrize("failure", ["larger", "lost_goal", "invalid", "provider_error"])
+@pytest.mark.asyncio
+async def test_non_improving_refinement_keeps_last_good_archive(failure):
+    history = [*turn("Goal", "old " * 340), *turn("A", "a" * 600),
+               *turn("B", "b" * 600), text("user", "C" * 540)]
+    summary = {"user_goals": ["Goal"], "changed_files": {}, "pending_tasks": ["x" * 900], "errors": []}
+    bad = {
+        "larger": summary_event(dict(summary, pending_tasks=["y" * 1800])),
+        "lost_goal": summary_event(dict(summary, user_goals=[], pending_tasks=["fix"])),
+        "invalid": [TextDelta(text="not json"), MessageDone()],
+        "provider_error": NonRetryableProviderError("Unavailable"),
+    }[failure]
+    provider = MockProvider([summary_event(summary), bad])
+    prepared = await ContextManager(1000).prepare(history, provider, (), asyncio.Event())
+    assert len(provider.requests) == 2
+    assert read_archive(prepared.messages)["pending_tasks"][0] == "x" * 900
+    assert prepared.messages[-5:] == tuple(history[-5:])
+
+
+@pytest.mark.asyncio
+async def test_three_turns_alone_overflow_summarizes_completed_answer_in_place():
+    history = [*turn("First", "a" * 1750), *turn("Second", "b" * 950), text("user", "c" * 350)]
+    provider = MockProvider([summary_event({
+        "user_goals": ["First"], "changed_files": {}, "pending_tasks": ["Run checks"], "errors": [],
+    })])
+    manager = ContextManager(1000)
+    prepared = await manager.prepare(history, provider, (), asyncio.Event())
+    assert estimate_tokens(history) > manager.context_window
+    assert estimate_tokens(prepared.messages) <= manager.limit
+    assert [m.id for m in prepared.messages] == [m.id for m in history]
+    assert prepared.messages[0] == history[0] and prepared.messages[2:] == tuple(history[2:])
+    assert "Run checks" in prepared.messages[1].text and history[1].text == "a" * 1750
+    assert_protocol_pairs(prepared.messages, [])
+
+
+@pytest.mark.asyncio
+async def test_refinement_is_bounded_even_when_each_summary_saves_one_token():
+    history = [*turn("Goal", "old " * 340), *turn("A", "a" * 600),
+               *turn("B", "b" * 600), text("user", "C" * 540)]
+    provider = MockProvider([
+        summary_event({"user_goals": ["Goal"], "changed_files": {},
+                       "pending_tasks": ["x" * size], "errors": []})
+        for size in (900, 897, 894, 891, 888)
+    ])
+    prepared = await ContextManager(1000).prepare(history, provider, (), asyncio.Event())
+    assert len(provider.requests) == 4
+    assert read_archive(prepared.messages)["pending_tasks"] == ["x" * 891]
