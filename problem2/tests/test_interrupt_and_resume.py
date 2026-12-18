@@ -58,6 +58,7 @@ def assert_cancelled_batch(history, *, crashed=False):
             if block["type"] == "tool_result"] == ["call-0", "call-1", "call-2"]
 
 
+# 完成一个工具后取消，保留真实结果并为剩余调用补齐取消结果。
 @pytest.mark.asyncio
 async def test_cancelling_after_one_result_keeps_it_and_fills_remaining_calls(tmp_path):
     provider = MockProvider([echo_batch(), [TextDelta(text="Working again."), MessageDone()]])
@@ -77,6 +78,7 @@ async def test_cancelling_after_one_result_keeps_it_and_fills_remaining_calls(tm
         assert_cancelled_batch(reopened.history)
 
 
+# 流式输出卡住时取消，保留已显示的文本，丢弃未拼完的工具调用。
 @pytest.mark.asyncio
 async def test_cancel_stalled_stream_saves_visible_text_without_partial_tool_call(tmp_path):
     waiting = asyncio.Event()
@@ -111,6 +113,7 @@ async def test_cancel_stalled_stream_saves_visible_text_without_partial_tool_cal
         assert reopened.history[-1] == partial
 
 
+# 写文件过程中取消时，等待写入结束并记录真实结果。
 @pytest.mark.asyncio
 async def test_cancelling_an_in_progress_file_change_waits_for_the_real_result(tmp_path):
     started = asyncio.Event()
@@ -146,6 +149,7 @@ async def test_cancelling_an_in_progress_file_change_waits_for_the_real_result(t
     assert_cancelled_batch(runner.history)
 
 
+# 崩溃恢复时去掉末尾写到一半的记录，保留已写入磁盘的工具结果。
 @pytest.mark.asyncio
 async def test_crash_repair_keeps_fsynced_results_trims_torn_tail_and_resumes(tmp_path):
     directory = tmp_path / ".sessions"
@@ -183,6 +187,7 @@ async def test_crash_repair_keeps_fsynced_results_trims_torn_tail_and_resumes(tm
     assert path.read_bytes() == before
 
 
+# 会话文件限制访问权限、隐藏密钥，并处理未完成的文本。
 def test_session_files_are_private_and_mask_secrets_and_handle_unfinished_text(tmp_path):
     directory = tmp_path / ".sessions"
     with SessionJournal(directory, masker=SecretMasker(["local-secret"])) as journal:
@@ -202,6 +207,7 @@ def test_session_files_are_private_and_mask_secrets_and_handle_unfinished_text(t
         SessionJournal(directory, "../other")
 
 
+# 任务执行期间连续两次中断时，请求退出会话。
 @pytest.mark.asyncio
 async def test_double_interrupt_requests_exit_during_active_turn():
     interrupts = _Interrupts()
@@ -212,6 +218,7 @@ async def test_double_interrupt_requests_exit_during_active_turn():
     assert interrupts.exit.is_set()
 
 
+# Windows 下取消命令时，调用 taskkill 清理整个进程树。
 @pytest.mark.asyncio
 async def test_windows_cleanup_invokes_taskkill_for_process_tree(monkeypatch):
     commands = []
@@ -244,6 +251,7 @@ def _running_process(pid):
     return True
 
 
+# 终止命令时，即使子进程忽略终止信号也能将其清理。
 @pytest.mark.skipif(os.name != "posix", reason="Checks POSIX process-group state.")
 @pytest.mark.parametrize("interrupt", ["timeout", "cancel"])
 @pytest.mark.asyncio
@@ -303,6 +311,7 @@ async def test_shell_terminates_descendant_that_ignores_sigterm(tmp_path, interr
                 os.kill(pid, signal.SIGKILL)
 
 
+# 启动时显示会话 ID，用该 ID 恢复时能加载之前的对话。
 def test_cli_announces_session_and_resume_reloads_conversation(tmp_path):
     first = CliRunner().invoke(app, input="store this\n/exit\n")
     assert first.exit_code == 0, first.output
@@ -314,6 +323,7 @@ def test_cli_announces_session_and_resume_reloads_conversation(tmp_path):
         assert [m.text for m in journal.history if m.role == "user"] == ["store this", "continue"]
 
 
+# 执行时按 Ctrl+C 取消当前任务，空闲时再按则退出程序。
 @pytest.mark.skipif(os.name != "posix", reason="Sends real POSIX SIGINT to the CLI subprocess.")
 @pytest.mark.parametrize("waiting_for", ["stream", "confirmation"])
 @pytest.mark.asyncio

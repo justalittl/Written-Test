@@ -235,16 +235,21 @@ async def run_session(
     settings: Settings, max_steps: int | None, sandbox: WorkspaceSandbox, yes: bool, resume: str | None = None,
     *, env_path: Path = Path(".env"),
 ) -> None:
+    # 1. 收集密钥，方便在输出中隐藏它们。
     keys = model_keys(env_path)
     secrets = [settings.api_key.get_secret_value()] if settings.api_key else []
     secrets.extend(key.get_secret_value() for key in keys.values())
     masker = SecretMasker.from_environment(secrets)
+
+    # 2. 准备终端的输出和输入。
     renderer = TerminalRenderer(masker)
     terminal = _TerminalInput()
-    # Route payload logging through the masker even when SDK debug flags are set.
+
+    # 只保留这些库的警告和错误，减少敏感信息泄露。
     for name in ("openai", "anthropic", "httpx", "httpx2", "httpcore", "httpcore2"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
+    # 3. 定义工具执行前的确认流程。传入 --yes 时自动同意。
     async def confirm(preview: str) -> bool:
         renderer.action_preview(preview)
         if yes:
@@ -260,6 +265,7 @@ async def run_session(
                 return False
             renderer.status("Enter y or n.")
 
+    # 4. 限制工具输出大小，注册可用工具。
     limits = OutputLimits(lines=settings.max_tool_output_lines, bytes=settings.max_tool_output_bytes)
     registry = ToolRegistry([
         ListFilesTool(sandbox, limits),
@@ -269,16 +275,21 @@ async def run_session(
         GrepTool(sandbox, limits),
         RunShellTool(sandbox, limits),
     ])
+
+    # 5. 接管 Ctrl+C，让会话处理中断。
     interrupts = _Interrupts()
     previous_handler = signal.signal(signal.SIGINT, lambda *_: interrupts.loop.call_soon_threadsafe(interrupts.receive))
+
+    # 6. 新建或恢复会话，准备日志和重试策略。
     try:
         with SessionJournal(Path(".sessions"), resume, masker=masker) as journal:
             async with AsyncExitStack() as active:
                 logger = JsonlLogger(settings.log_path, masker)
                 policy = RetryPolicy(max_retries=settings.max_retries)
 
+                # 7. 创建模型客户端，给模型调用加上日志和重试功能。
                 async def activate(profile: Settings) -> BaseProvider:
-                    # Acquire the next client before releasing the current one.
+                    # 先创建新客户端，成功后再关闭旧客户端。
                     async with AsyncExitStack() as pending:
                         try:
                             provider = await pending.enter_async_context(open_provider(profile))
@@ -289,11 +300,13 @@ async def run_session(
                     logged = LoggedProvider(provider, logger, name=profile.provider, model=profile.model)
                     return RetryingProvider(logged, policy)
 
+                # 8. 用户输入 /model 时，替换当前的模型客户端。
                 async def switch_model(target: str) -> Settings:
                     profile = switched_settings(settings, keys, target)
                     runner.provider = await activate(profile)
                     return profile
 
+                # 9. 组装 AgentRunner，它的 run_turn 方法负责小循环。
                 runner = AgentRunner(
                     await activate(settings),
                     registry,
@@ -303,6 +316,8 @@ async def run_session(
                     confirm=confirm,
                     session=journal,
                 )
+
+                # 10. 显示启动信息，进入大循环。
                 name = {"mock": "Mock", "openai": "OpenAI", "anthropic": "Anthropic", "deepseek": "DeepSeek"}[
                     settings.provider
                 ]
@@ -313,6 +328,7 @@ async def run_session(
                     runner, renderer, terminal, interrupts, provider_name=settings.provider, switch_model=switch_model,
                 )
     finally:
+        # 会话结束后，恢复原来的 Ctrl+C 处理方式。
         signal.signal(signal.SIGINT, previous_handler)
 
 
@@ -329,7 +345,10 @@ def run(
     yes: Annotated[bool, typer.Option("--yes", help="Approve tool actions without prompting.")] = False,
 ) -> None:
     try:
+        # 1. 创建工作区沙箱，限制本地工具能访问的文件范围。
         sandbox = WorkspaceSandbox(workdir)
+
+        # 2. 显式要求配置时提示输入密钥。自动提示仅在需要配置时触发。
         if setup_deepseek or (sys.stdin.isatty() and needs_deepseek_setup(config, env_file)):
             try:
                 key = typer.prompt(
@@ -337,17 +356,24 @@ def run(
                     hide_input=True, default="", show_default=False,
                 ).strip()
             except (EOFError, KeyboardInterrupt, typer.Abort):
+                # 输入结束或用户取消时，跳过密钥保存，继续启动。
                 key = ""
             if key:
                 save_deepseek_env(key, env_file)
                 typer.echo(f"已保存 DeepSeek API Key（{mask_key_preview(key)}）。.env 已在 .gitignore 中忽略，不会上传 Git。")
+
+        # 3. 保存密钥后再加载配置，让本次会话也能使用刚输入的密钥。
         settings = load_settings(config, env_path=env_file)
     except (ConfigError, ToolError) as error:
+        # 初始化失败时，将错误写入标准错误流，并以状态码 2 退出。
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
+
+    # 4. 启动异步会话。
     try:
         asyncio.run(run_session(settings, max_steps, sandbox, yes, resume, env_path=env_file))
     except (SessionError, ConfigError) as error:
+        # 会话启动或运行期间，若会话错误或配置错误传到这里，就结束程序。
         typer.echo(str(error), err=True)
         raise typer.Exit(2) from None
 

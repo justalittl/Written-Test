@@ -65,6 +65,7 @@ def _sdk_script(protocol, partial):
     )
 
 
+# 工具参数因输出上限被截断时，返回错误并确保历史仍可用于下一次请求。
 @pytest.mark.parametrize("protocol,reason", [("openai", "length"), ("anthropic", "max_tokens")])
 @pytest.mark.asyncio
 async def test_truncated_native_tool_json_is_reported_and_replayed_as_valid_history(protocol, reason):
@@ -104,6 +105,7 @@ async def test_truncated_native_tool_json_is_reported_and_replayed_as_valid_hist
         assert result_message["content"][0]["is_error"] is True
 
 
+# 未知工具、缺少参数、类型错误和非法 JSON 分别返回对应的工具错误。
 @pytest.mark.asyncio
 async def test_unknown_tool_missing_field_wrong_type_and_bad_json_are_individual_tool_errors():
     script = [
@@ -131,6 +133,7 @@ async def test_unknown_tool_missing_field_wrong_type_and_bad_json_are_individual
     assert "JSON object" in results[4].content
 
 
+# 把符合格式的纯文本工具调用转成原生调用记录，并分配唯一 ID。
 @pytest.mark.parametrize("fenced,field", [(False, "arguments"), (True, "input")])
 @pytest.mark.asyncio
 async def test_text_tool_calls_use_native_history_and_unique_ids(fenced, field):
@@ -160,6 +163,7 @@ async def test_text_tool_calls_use_native_history_and_unique_ids(fenced, field):
     assert ids[0] != ids[1]
 
 
+# 带说明文字的示例或含义不明确的 JSON 保留为普通文本。
 @pytest.mark.parametrize("text", [
     "Here is an example.\n" + fallback("echo", {"text": "sample"}, fenced=True),
     fallback("echo", {"text": "sample"}, fenced=True) + "\nUse this as documentation.",
@@ -181,6 +185,7 @@ async def test_prose_examples_and_ambiguous_envelopes_are_returned_as_text(text)
     assert len(provider.requests) == 1
 
 
+# 模型同时返回文本和原生工具调用时，优先处理原生调用。
 @pytest.mark.asyncio
 async def test_native_tool_channel_takes_precedence_over_fallback_text():
     tool = EchoTool()
@@ -195,6 +200,7 @@ async def test_native_tool_channel_takes_precedence_over_fallback_text():
     assert runner.history[1].tool_calls[0].source == "native"
 
 
+# 从文本识别出的工具调用同样要校验参数、检查路径并确认危险操作。
 @pytest.mark.asyncio
 async def test_text_fallback_runs_pydantic_sandbox_and_dangerous_action_confirmation(tmp_path):
     sandbox = tmp_path / "workspace"
@@ -230,6 +236,7 @@ async def test_text_fallback_runs_pydantic_sandbox_and_dangerous_action_confirma
     assert not (tmp_path / "outside.txt").exists()
 
 
+# 参数顺序不同或省略默认值时，仍能识别相同的工具调用。
 def test_loop_fingerprint_uses_validated_defaults_and_ignores_json_key_order(tmp_path):
     detector = LoopDetector()
     registry = ToolRegistry([ReadFileTool(WorkspaceSandbox(tmp_path))])
@@ -243,6 +250,7 @@ def test_loop_fingerprint_uses_validated_defaults_and_ignores_json_key_order(tmp
     assert decisions == [None, None, "warn", None]
 
 
+# 重复调用先警告再停止，为跳过的调用补齐结果，并允许下一轮对话。
 @pytest.mark.parametrize("actions", ["AAAA", "ABABA", "ABCABCA"])
 @pytest.mark.asyncio
 async def test_loop_warning_then_stop_pairs_skipped_calls_and_allows_next_turn(actions):
@@ -272,6 +280,7 @@ async def test_loop_warning_then_stop_pairs_skipped_calls_and_allows_next_turn(a
     assert tool.inputs[-1] == "A"
 
 
+# 首次发现循环时跳过本批剩余调用，让模型先看到警告。
 @pytest.mark.asyncio
 async def test_first_loop_warning_reaches_model_before_stopping_or_running_more_calls():
     tool = EchoTool()
@@ -290,6 +299,7 @@ async def test_first_loop_warning_reaches_model_before_stopping_or_running_more_
     assert tool.inputs == ["A", "A", "B"]
 
 
+# 命令行显示循环停止提示后，仍能接收下一条用户输入。
 def test_cli_shows_tool_loop_notice_and_accepts_another_turn(tmp_path, monkeypatch):
     (tmp_path / "note.txt").write_text("sample")
     provider = MockProvider([

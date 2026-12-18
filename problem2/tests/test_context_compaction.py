@@ -79,6 +79,7 @@ def assert_protocol_pairs(messages, expected_ids):
             if block["type"] == "tool_result"] == expected_ids
 
 
+# 按完整问答和工具调用分组，再按调用 ID 把乱序结果排回调用顺序。
 def test_atomic_units_preserve_text_exchanges_and_order_tool_results_by_call_id():
     first = call("a", "read_file", path="one.txt")
     second = call("b", "read_file", path="two.txt")
@@ -94,6 +95,7 @@ def test_atomic_units_preserve_text_exchanges_and_order_tool_results_by_call_id(
     assert_protocol_pairs(sanitize_history(history), ["a", "b"])
 
 
+# 历史中的工具调用与结果无法正确配对时，拒绝转换。
 @pytest.mark.parametrize("problem", ["orphan", "missing", "duplicate", "wrong name", "intervening text", "leading assistant"])
 def test_sanitize_rejects_history_that_cannot_be_translated(problem):
     first = call("a", "read_file", path="one.txt")
@@ -113,6 +115,7 @@ def test_sanitize_rejects_history_that_cannot_be_translated(problem):
         sanitize_history(histories[problem])
 
 
+# 一级压缩只缩短旧工具结果并保留截断提示，无需请求模型。
 @pytest.mark.asyncio
 async def test_level_one_folds_old_tool_payload_and_keeps_truncation_hint_without_model_call():
     reading = call("old", "read_file", path="server.log", start_line=1, end_line=5000)
@@ -147,6 +150,7 @@ async def test_level_one_folds_old_tool_payload_and_keeps_truncation_hint_withou
     assert "[Earlier tool output compacted; re-run tool if full content is needed]" in anthropic_tool_block["content"]
 
 
+# 即使容量限制落在一组工具调用中间，也要保留完整的调用与结果配对。
 @pytest.mark.asyncio
 async def test_budget_boundary_inside_multi_tool_group_never_leaves_partial_history():
     old_edit = call("older-edit", "edit_file", path="src/core.py", old_string="draft", new_string="stable")
@@ -180,6 +184,7 @@ async def test_budget_boundary_inside_multi_tool_group_never_leaves_partial_hist
     assert_protocol_pairs(prepared.messages, ["recent-read", "recent-list"])
 
 
+# 二级压缩用当前模型生成摘要，后续请求复用已有摘要。
 @pytest.mark.asyncio
 async def test_level_two_summarizes_with_same_provider_and_reuses_archive():
     write = call("write", "write_file", path="src/worker.py", content="run = True")
@@ -238,6 +243,7 @@ async def test_level_two_summarizes_with_same_provider_and_reuses_archive():
     assert "Write duplicate-job tests" in extended_archive["pending_tasks"]
 
 
+# 即使压缩后仍超出限制，也要保留近期对话和工具结果。
 @pytest.mark.asyncio
 async def test_recent_turns_and_tool_results_survive_when_the_threshold_is_unreachable():
     reading = call("recent", "read_file", path="data.txt")
@@ -255,6 +261,7 @@ async def test_recent_turns_and_tool_results_survive_when_the_threshold_is_unrea
     assert_protocol_pairs(prepared.messages, ["recent"])
 
 
+# 待摘要的历史本身就超过模型容量时，跳过摘要请求。
 @pytest.mark.asyncio
 async def test_summary_request_is_skipped_if_the_archived_transcript_itself_would_overflow():
     old = turn("Original objective", "Very large assistant response. " * 750)
@@ -276,6 +283,7 @@ class LargeTool(BaseTool[ToolArguments]):
         return "Alpha\n中文\nGamma\nDelta"
 
 
+# 工具输出过长时，先截断再放入下一次模型请求。
 @pytest.mark.asyncio
 async def test_runner_truncates_plain_tool_output_before_refilling_the_model_history():
     tools = ToolRegistry([LargeTool()])
@@ -292,6 +300,7 @@ async def test_runner_truncates_plain_tool_output_before_refilling_the_model_his
     assert block.content == "Alpha\n中\n[输出已截断，共 4 行，可使用 read_file 指定行号范围继续读取]"
 
 
+# 工具已截断输出时，保留原始数量和截断提示。
 def test_existing_source_truncation_keeps_original_count_and_hint():
     limit = OutputLimits(lines=2, bytes=5)
     buffer = OutputBuffer(limit)
@@ -303,6 +312,7 @@ def test_existing_source_truncation_keeps_original_count_and_hint():
     assert compact.content == "first\n[输出已截断，共 4 行，可使用 read_file 指定行号范围继续读取]"
 
 
+# 请求模型前准备上下文，并把生成摘要消耗的 Token 计入本轮用量。
 @pytest.mark.asyncio
 async def test_runner_prepares_context_and_includes_summary_usage_in_turn_total():
     old = turn("Original task", "Prior detail. " * 55)
@@ -332,6 +342,7 @@ async def test_runner_prepares_context_and_includes_summary_usage_in_turn_total(
     assert "Tokens  input 700  output 45" in rendered.getvalue()
 
 
+# 估算 Token 数量时，计入工具定义和文本的 UTF-8 字节数。
 def test_token_estimate_includes_tool_definitions_and_utf8():
     ascii_message = text("user", "123456")
     multibyte_message = text("user", "一二三四五六")
@@ -340,6 +351,7 @@ def test_token_estimate_includes_tool_definitions_and_utf8():
     assert estimate_tokens([multibyte_message], [tool]) > estimate_tokens([multibyte_message])
 
 
+# 无论摘要是新生成还是从缓存读取，都只在必要时缩短近期工具结果。
 @pytest.mark.asyncio
 async def test_new_and_cached_archives_fold_recent_results_only_as_needed():
     old = turn("Original goal", "old detail " * 600)
@@ -361,6 +373,7 @@ async def test_new_and_cached_archives_fold_recent_results_only_as_needed():
     assert not provider.requests
 
 
+# 逐步精简摘要直到满足容量限制，并缓存最佳摘要。
 @pytest.mark.asyncio
 async def test_refines_until_under_budget_and_caches_best_summary():
     history = [*turn("Goal", "old " * 340), *turn("A", "a" * 600),
@@ -384,6 +397,7 @@ async def test_refines_until_under_budget_and_caches_best_summary():
     assert len(provider.requests) == 3
 
 
+# 新摘要没有节省空间时，保留上一次有效的摘要。
 @pytest.mark.parametrize("failure", ["larger", "lost_goal", "invalid", "provider_error"])
 @pytest.mark.asyncio
 async def test_non_improving_refinement_keeps_last_good_archive(failure):
@@ -403,6 +417,7 @@ async def test_non_improving_refinement_keeps_last_good_archive(failure):
     assert prepared.messages[-5:] == tuple(history[-5:])
 
 
+# 仅最近三轮就超出限制时，在原位置用摘要替换已完成的回答。
 @pytest.mark.asyncio
 async def test_three_turns_alone_overflow_summarizes_completed_answer_in_place():
     history = [*turn("First", "a" * 1750), *turn("Second", "b" * 950), text("user", "c" * 350)]
@@ -419,6 +434,7 @@ async def test_three_turns_alone_overflow_summarizes_completed_answer_in_place()
     assert_protocol_pairs(prepared.messages, [])
 
 
+# 即使每次只节省一个 Token，也要限制精简摘要的次数。
 @pytest.mark.asyncio
 async def test_refinement_is_bounded_even_when_each_summary_saves_one_token():
     history = [*turn("Goal", "old " * 340), *turn("A", "a" * 600),

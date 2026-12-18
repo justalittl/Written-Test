@@ -57,6 +57,7 @@ def ready(name, arguments, *, call_id="call-1", index=0):
     ))
 
 
+# 拒绝通过相对路径或绝对路径访问工作区外的文件。
 def test_path_sandbox_rejects_relative_and_absolute_escapes(sandbox, tmp_path):
     external = tmp_path / "external.txt"
     external.write_text("outside", encoding="utf-8")
@@ -72,6 +73,7 @@ def test_path_sandbox_rejects_relative_and_absolute_escapes(sandbox, tmp_path):
     assert sandbox.resolve_path("src/../inside.txt") == inside
 
 
+# 文件或上级目录是符号链接时，也不能借此访问工作区之外。
 @pytest.mark.asyncio
 async def test_symlink_file_and_parent_cannot_escape(sandbox, tmp_path):
     external = tmp_path / "external"
@@ -91,6 +93,7 @@ async def test_symlink_file_and_parent_cannot_escape(sandbox, tmp_path):
     assert outside_file.read_text(encoding="utf-8") == "outside"
 
 
+# 列目录和搜索文本时，跳过忽略目录及符号链接。
 @pytest.mark.asyncio
 async def test_list_and_grep_skip_ignored_directories_and_links(sandbox, tmp_path):
     source = sandbox.root / "src"
@@ -121,6 +124,7 @@ async def test_list_and_grep_skip_ignored_directories_and_links(sandbox, tmp_pat
         await GrepTool(sandbox).run(GrepArguments(pattern="["))
 
 
+# 搜索结果超出限制时提示模型，让模型调整后重试。
 @pytest.mark.asyncio
 async def test_grep_overflow_is_reported_and_model_can_retry(sandbox):
     provider = MockProvider([
@@ -135,6 +139,7 @@ async def test_grep_overflow_is_reported_and_model_can_retry(sandbox):
     assert provider.requests[2].messages[-1].tool_results[0].status == "ok"
 
 
+# 按行读取时包含起止行，内容超限时显示截断提示。
 @pytest.mark.asyncio
 async def test_read_file_uses_inclusive_lines_and_reports_truncation(sandbox):
     (sandbox.root / "text.txt").write_bytes("第一行\r\n第二行\n第三行".encode())
@@ -151,6 +156,7 @@ async def test_read_file_uses_inclusive_lines_and_reports_truncation(sandbox):
     assert result.truncated
 
 
+# 严格校验工具参数，拒绝不符合定义的输入。
 @pytest.mark.parametrize("payload", [
     {"path": "text.txt", "start_line": "1"}, {"path": "text.txt", "start_line": 0},
     {"path": "text.txt", "start_line": 4, "end_line": 1}, {"path": "text.txt", "unexpected": True},
@@ -160,6 +166,7 @@ def test_tool_parameters_use_strict_validation(payload):
         ReadFileArguments.model_validate_json(json.dumps(payload))
 
 
+# 写入前预览新文件内容，并验证已有文件可以被覆盖。
 @pytest.mark.asyncio
 async def test_write_previews_new_file_and_overwrites_existing_file(sandbox):
     target = sandbox.root / "nested" / "deeper" / "text.txt"
@@ -178,6 +185,7 @@ async def test_write_previews_new_file_and_overwrites_existing_file(sandbox):
     assert target.read_text(encoding="utf-8") == "second\n"
 
 
+# 待替换文本不存在、重复出现或有重叠匹配时，拒绝编辑。
 @pytest.mark.parametrize("text,old,error", [
     ("one two", "three", "not found"), ("a\na\n", "a", "multiple locations"),
     ("aaa", "aa", "multiple locations"),
@@ -191,6 +199,7 @@ async def test_edit_rejects_missing_duplicate_and_overlapping_matches(sandbox, t
     assert target.read_text(encoding="utf-8") == text
 
 
+# 只替换唯一匹配项，预览后文件发生变化时拒绝覆盖。
 @pytest.mark.asyncio
 async def test_edit_replaces_once_and_preserves_file_when_preview_becomes_stale(sandbox):
     target = sandbox.root / "text.txt"
@@ -210,6 +219,7 @@ async def test_edit_replaces_once_and_preserves_file_when_preview_becomes_stale(
     assert not list(sandbox.root.glob(".mini-agent-*.tmp"))
 
 
+# 预览后目标被重定向到工作区外时，拒绝继续写入。
 @pytest.mark.asyncio
 async def test_preview_cannot_be_used_after_target_is_redirected_outside(sandbox, tmp_path):
     folder = sandbox.root / "src"
@@ -224,6 +234,7 @@ async def test_preview_cannot_be_used_after_target_is_redirected_outside(sandbox
     assert not (outside / "new.txt").exists()
 
 
+# 在工作区执行命令，分别返回退出码、标准输出和标准错误。
 @pytest.mark.asyncio
 async def test_shell_uses_workspace_and_returns_exit_code_with_stdout_and_stderr(sandbox):
     arguments = RunShellArguments(command=shell_python(
@@ -237,6 +248,7 @@ async def test_shell_uses_workspace_and_returns_exit_code_with_stdout_and_stderr
     assert result.is_error
 
 
+# 命令超时时，保留超时前已经产生的输出。
 @pytest.mark.asyncio
 async def test_shell_timeout_keeps_available_output(sandbox):
     arguments = RunShellArguments(command=shell_python(
@@ -250,6 +262,7 @@ async def test_shell_timeout_keeps_available_output(sandbox):
     assert result.is_error
 
 
+# 同时读取标准输出和标准错误，限制保留的内容大小。
 @pytest.mark.asyncio
 async def test_shell_drains_both_streams_with_bounded_output(sandbox):
     arguments = RunShellArguments(command=shell_python(
@@ -265,6 +278,7 @@ async def test_shell_drains_both_streams_with_bounded_output(sandbox):
     assert result.truncated
 
 
+# 用户拒绝操作后，仍为工具调用记录结果并继续对话。
 @pytest.mark.asyncio
 async def test_rejected_tool_results_stay_paired_and_conversation_continues(sandbox):
     command = shell_python("from pathlib import Path; Path('shell-side-effect').touch()")
@@ -292,6 +306,7 @@ async def test_rejected_tool_results_stay_paired_and_conversation_continues(sand
     assert all(block.is_error and block.content == "User rejected this operation." for block in results)
 
 
+# 命令行注册工具后，按用户的确认决定是否执行操作。
 @pytest.mark.parametrize("answer,flags,created", [("n\n", [], False), ("y\n", [], True), ("", ["--yes"], True)])
 def test_cli_registers_tools_and_honors_confirmation(sandbox, tmp_path, monkeypatch, answer, flags, created):
     monkeypatch.chdir(tmp_path)

@@ -34,6 +34,7 @@ def echo_call(call_id: str, arguments: str) -> ToolCallReady:
     )
 
 
+# 消息保存再读回后，文本、工具调用和工具结果仍保持各自的类型。
 def test_message_round_trip_preserves_content_block_types() -> None:
     message = Message(role="assistant", blocks=[
         TextBlock(text="Checking."),
@@ -47,6 +48,7 @@ def test_message_round_trip_preserves_content_block_types() -> None:
         )])
 
 
+# 按顺序接收流式文本，并核对最终回答和 Token 用量。
 @pytest.mark.asyncio
 async def test_text_stream_and_usage() -> None:
     usage = TokenUsage(input_tokens=5, output_tokens=2)
@@ -68,6 +70,7 @@ async def test_text_stream_and_usage() -> None:
     assert [message.text for message in provider.requests[0].messages] == ["Say hello"]
 
 
+# 多个工具调用的片段交错到达时，结果仍按调用顺序和 ID 配对。
 @pytest.mark.asyncio
 async def test_interleaved_tool_calls_receive_ordered_matching_results() -> None:
     provider = MockProvider([
@@ -102,6 +105,7 @@ async def test_interleaved_tool_calls_receive_ordered_matching_results() -> None
     ]
 
 
+# 发起下一轮请求时，模型仍能看到之前的对话。
 @pytest.mark.asyncio
 async def test_multiturn_history_keeps_prior_conversation() -> None:
     provider = MockProvider([
@@ -121,6 +125,7 @@ async def test_multiturn_history_keeps_prior_conversation() -> None:
     ]
 
 
+# 达到最大步数时停止小循环，历史中的工具调用仍有对应结果。
 @pytest.mark.asyncio
 async def test_step_limit_stops_with_complete_tool_history() -> None:
     provider = MockProvider([
@@ -141,6 +146,7 @@ async def test_step_limit_stops_with_complete_tool_history() -> None:
     assert (await runner.run_turn("Continue")).text == "Continuing."
 
 
+# 模拟模型在输出过程中抛出异常，验证异常能传给调用方。
 @pytest.mark.asyncio
 async def test_mock_can_raise_during_a_response() -> None:
     provider = MockProvider([[
@@ -156,6 +162,7 @@ async def test_mock_can_raise_during_a_response() -> None:
     assert [message.role for message in runner.history] == ["user"]
 
 
+# 模型输出流意外中断时，不发布或执行未确认的工具调用。
 @pytest.mark.asyncio
 async def test_incomplete_stream_does_not_publish_or_execute_tool_calls() -> None:
     tool = EchoTool()
@@ -170,6 +177,7 @@ async def test_incomplete_stream_does_not_publish_or_execute_tool_calls() -> Non
     assert [message.role for message in runner.history] == ["user"]
 
 
+# 用模拟模型连续处理两次用户输入，再退出大循环。
 def test_mock_repl_accepts_two_prompts_and_exits(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MINI_AGENT_PROVIDER", "mock")

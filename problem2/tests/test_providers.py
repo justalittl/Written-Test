@@ -86,6 +86,7 @@ def anthropic_block(index, block, *deltas):
     ]
 
 
+# 拼接 OpenAI 交错返回的工具调用片段，并按调用 ID 回传结果。
 @pytest.mark.asyncio
 async def test_openai_stream_reassembles_interleaved_tool_calls_and_sends_matching_results():
     first = openai_sse(
@@ -133,6 +134,7 @@ async def test_openai_stream_reassembles_interleaved_tool_calls_and_sends_matchi
     assert [message["content"] for message in messages[2:]] == ["alpha", "beta"]
 
 
+# 保留 Anthropic 内容块顺序，并按原生协议回传工具结果。
 @pytest.mark.asyncio
 async def test_anthropic_stream_preserves_block_order_and_native_tool_round_trip():
     first = anthropic_sse(
@@ -188,6 +190,7 @@ async def test_anthropic_stream_preserves_block_order_and_native_tool_round_trip
     ]
 
 
+# 转换协议时，工具错误结果仍排在后续用户文本之前。
 def test_protocol_translations_keep_error_result_before_follow_up_text():
     call = ToolUseBlock(call_id="a", name="echo", raw_arguments='{"text":')
     result = ToolResultBlock(call_id="a", name="echo", content="Malformed JSON", is_error=True, status="error")
@@ -212,6 +215,7 @@ def test_protocol_translations_keep_error_result_before_follow_up_text():
     assert blocks[0]["tool_use_id"] == "a"
 
 
+# 遇到限流、服务器错误或超时时，重新发起请求。
 @pytest.mark.parametrize("sdk,client_class,provider_class", [
     (openai, openai.AsyncOpenAI, OpenAIProvider),
     (anthropic, anthropic.AsyncAnthropic, AnthropicProvider),
@@ -257,6 +261,7 @@ async def test_retry_refires_on_429_5xx_and_timeout(sdk, client_class, provider_
     assert delays == [1.25, 2.25, 4]
 
 
+# Anthropic 在输出文本前报告过载时，允许重试。
 @pytest.mark.asyncio
 async def test_anthropic_retries_an_overload_event_before_text():
     responses = iter([
@@ -278,6 +283,7 @@ async def test_anthropic_retries_an_overload_event_before_text():
         assert (await AgentRunner(provider).run_turn("Hello")).text == "OK"
 
 
+# 遇到不可重试的错误时只请求一次，且不泄露原始错误响应。
 @pytest.mark.parametrize("status,advice", [(400, "request parameters"), (401, "API key"), (403, "permissions")])
 @pytest.mark.asyncio
 async def test_permanent_status_fails_once_without_exposing_sdk_body(status, advice):
@@ -300,6 +306,7 @@ async def test_permanent_status_fails_once_without_exposing_sdk_body(status, adv
     assert "sk-ant-test" not in str(error.value)
 
 
+# 重试次数有上限，已经输出文本后不再重试，避免重复输出。
 @pytest.mark.asyncio
 async def test_retry_limit_and_no_replay_after_streamed_text():
     error = RetryableProviderError("temporary failure")
@@ -317,6 +324,7 @@ async def test_retry_limit_and_no_replay_after_streamed_text():
     assert chunks == ["visible"]
 
 
+# 等待重试期间收到取消信号时，立即结束等待。
 @pytest.mark.asyncio
 async def test_cancel_event_interrupts_retry_delay():
     event = asyncio.Event()
@@ -334,6 +342,7 @@ async def test_cancel_event_interrupts_retry_delay():
     assert len(mock.requests) == 1
 
 
+# 敏感信息跨多个流式片段时仍能隐藏，同时保留正常文件名。
 def test_masking_preserves_filenames_across_stream_boundaries():
     masker = SecretMasker(["sk-configured"])
     text = "task-list.md flask-app.py prefixsk-configured and sk-test-token!"
@@ -347,6 +356,7 @@ def test_masking_preserves_filenames_across_stream_boundaries():
     assert rendered.getvalue().strip() == "assistant> " + expected
 
 
+# 每次请求尝试都写日志，请求、响应和终端输出都要隐藏密钥。
 @pytest.mark.asyncio
 async def test_logs_each_attempt_and_masks_request_response_and_terminal(tmp_path, monkeypatch):
     known_key = 'private"value☃'
@@ -396,6 +406,7 @@ async def test_logs_each_attempt_and_masks_request_response_and_terminal(tmp_pat
     assert records[2]["request"]["messages"][-1]["blocks"][0]["content"] == "[REDACTED]"
 
 
+# 按优先级加载配置，校验失败时避免泄露敏感信息。
 def test_settings_precedence_and_safe_validation(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "agent.json"
@@ -419,6 +430,7 @@ def test_settings_precedence_and_safe_validation(tmp_path, monkeypatch):
     assert "invalid-secret-data" not in str(error.value)
 
 
+# 命令行使用配置指定的 OpenAI 客户端，关闭 SDK 自带重试。
 def test_cli_uses_configured_openai_provider_with_no_sdk_retries(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MINI_AGENT_PROVIDER", "openai")
@@ -451,6 +463,7 @@ def test_cli_uses_configured_openai_provider_with_no_sdk_retries(tmp_path, monke
     assert json.loads((tmp_path / "agent.jsonl").read_text())["outcome"] == "complete"
 
 
+# 加载 DeepSeek 默认配置，并允许显式设置覆盖默认值。
 def test_deepseek_preset_and_explicit_overrides(tmp_path, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "process-deepseek-key")
     settings = Settings(provider="deepseek")
@@ -477,6 +490,7 @@ def test_deepseek_preset_and_explicit_overrides(tmp_path, monkeypatch):
     assert load_settings(None, env_path=env_file).api_key.get_secret_value() == "preferred-key"
 
 
+# 根据已有配置判断是否需要提示用户输入 DeepSeek 密钥。
 def test_deepseek_setup_detection_respects_existing_configuration(tmp_path, monkeypatch):
     path = tmp_path / ".env"
     assert needs_deepseek_setup(None, path)
@@ -492,6 +506,7 @@ def test_deepseek_setup_detection_respects_existing_configuration(tmp_path, monk
     assert not needs_deepseek_setup(None, path)
 
 
+# 新增或更新 .env 中的密钥时保留注释，写完后一次性替换原文件。
 def test_save_deepseek_env_upserts_preserves_comments_and_replaces_atomically(tmp_path, monkeypatch):
     env_file = tmp_path / ".env.local"
     original = (
@@ -536,6 +551,7 @@ def test_save_deepseek_env_upserts_preserves_comments_and_replaces_atomically(tm
     assert list(tmp_path.iterdir()) == [env_file]
 
 
+# 保存密钥时保护配置模板，写入失败也不损坏原文件。
 def test_save_deepseek_env_protects_templates_and_keeps_existing_file_on_failure(tmp_path, monkeypatch):
     template = tmp_path / ".env.example"
     template.write_text("# template\n", encoding="utf-8")
@@ -558,6 +574,7 @@ def test_save_deepseek_env_protects_templates_and_keeps_existing_file_on_failure
     assert set(tmp_path.iterdir()) == {env_file, template}
 
 
+# 输入 DeepSeek 密钥时隐藏字符，保存后使用新配置启动。
 @pytest.mark.parametrize("forced", [False, True])
 def test_cli_deepseek_setup_hides_key_and_routes_saved_config(tmp_path, monkeypatch, forced):
     env_file = tmp_path / ".env.custom"
@@ -593,6 +610,7 @@ def test_cli_deepseek_setup_hides_key_and_routes_saved_config(tmp_path, monkeypa
     assert load_settings(None, env_path=env_file).api_key.get_secret_value() == key
 
 
+# 非交互模式或跳过密钥输入时，启动模拟模式且不保存密钥。
 @pytest.mark.parametrize("stdin,flags", [("/exit\n", []), ("\n/exit\n", ["--setup-deepseek"]),
                                          ("\x03/exit\n", ["--setup-deepseek"])])
 def test_cli_non_tty_or_skipped_setup_starts_mock_without_saving(tmp_path, monkeypatch, stdin, flags):
@@ -611,6 +629,7 @@ def test_cli_non_tty_or_skipped_setup_starts_mock_without_saving(tmp_path, monke
     assert not env_file.exists()
 
 
+# DeepSeek 返回 401 时，提示用户重新配置密钥。
 def test_deepseek_401_suggests_setup(tmp_path, monkeypatch):
     env_file = save_deepseek_env("local-deepseek-placeholder", tmp_path / ".env")
     client_class = openai.AsyncOpenAI
@@ -683,6 +702,7 @@ def _assert_contract_history(protocol, messages, expected):
     assert pairs == expected
 
 
+# 用相同场景验证两种协议的重试、工具结果回传和不可重试错误处理。
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
 @pytest.mark.asyncio
 async def test_dual_protocol_contract(protocol, monkeypatch):

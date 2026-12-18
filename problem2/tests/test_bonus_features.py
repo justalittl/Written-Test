@@ -19,6 +19,7 @@ from tests.test_providers import (
 from tests.test_tools_and_sandbox import ready
 
 
+# 切换模型协议后，工具调用与结果仍配对，各模型使用各自的密钥。
 def test_cli_switches_protocols_without_losing_tool_pairs_or_credentials(tmp_path, monkeypatch):
     env = tmp_path / ".env.local"
     env.write_text(
@@ -101,6 +102,7 @@ def test_cli_switches_protocols_without_losing_tool_pairs_or_credentials(tmp_pat
         assert key not in result.output + logs + session.read_text(encoding="utf-8")
 
 
+# 切换模型失败时，保留原模型和会话历史。
 def test_bad_model_switch_keeps_current_provider_and_history(monkeypatch):
     monkeypatch.setenv("MINI_AGENT_PROVIDER", "mock")
     monkeypatch.setenv("MINI_AGENT_API_KEY", "startup-only")
@@ -125,6 +127,7 @@ def test_bad_model_switch_keeps_current_provider_and_history(monkeypatch):
     assert [m.text for m in original.requests[-1].messages if m.role != "system"] == ["start", "one", "next"]
 
 
+# 编辑预览显示可读文本，写回后逐字节核对编码、BOM 和换行符。
 @pytest.mark.parametrize("encoding,source,old,new,expected", [
     ("utf-8", "a\nb\nc", "a\nb", "x\r\ny", "x\ny\nc"),
     ("utf-8-sig", "甲\r\n乙\r\n", "甲\n乙", "一\n二\n三", "一\r\n二\r\n三\r\n"),
@@ -151,6 +154,7 @@ async def test_edit_preserves_exact_bytes_and_previews_decoded_text(tmp_path, en
     assert path.read_bytes() == expected.encode(encoding)
 
 
+# 先读取文件再确认编辑，写回时保留 UTF-8 BOM 或 GBK 编码。
 @pytest.mark.parametrize("encoding", ["utf-8-sig", "gbk"])
 @pytest.mark.asyncio
 async def test_read_then_edit_preserves_encoding_after_confirmation(tmp_path, encoding):
@@ -178,6 +182,7 @@ async def test_read_then_edit_preserves_encoding_after_confirmation(tmp_path, en
     assert path.read_bytes() == "改后\r\n第二行\n第三行".encode(encoding)
 
 
+# 文件无法安全解码或新内容无法按原编码写入时，保留原文件。
 @pytest.mark.parametrize("data,old,new,error", [
     ("中文".encode("gbk"), "中文", "😀", "GBK"),
     (b"data\x00", "data", "new", "binary"),
@@ -195,6 +200,7 @@ async def test_unsafe_edits_fail_before_writing(tmp_path, data, old, new, error)
     assert path.read_bytes() == data
 
 
+# 文件里的伪造指令仍属于不可信数据，模型要求写文件时仍需用户确认。
 @pytest.mark.parametrize("tool", ["read_file", "grep"])
 @pytest.mark.asyncio
 async def test_injected_instructions_stay_inside_boundaries_and_need_confirmation(tmp_path, tool):
@@ -232,6 +238,7 @@ async def test_injected_instructions_stay_inside_boundaries_and_need_confirmatio
     assert not (tmp_path / "side-effect").exists()
 
 
+# 压缩上下文后，标记不可信数据的起止边界仍完整。
 @pytest.mark.asyncio
 async def test_compaction_preserves_both_boundaries(tmp_path):
     (tmp_path / "long").write_text("untrusted text " * 500, encoding="utf-8")

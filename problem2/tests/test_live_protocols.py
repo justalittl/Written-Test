@@ -30,6 +30,7 @@ def deepseek_key():
     return key
 
 
+# 通过两种协议请求真实 DeepSeek，检查 echo 工具执行、结果回传和流式回答。
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])
 @pytest.mark.asyncio
 async def test_deepseek_live_stream_and_tool_round_trip(protocol, deepseek_key, monkeypatch):
