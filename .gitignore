@@ -1,0 +1,27 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Environment & Secrets (NEVER commit API keys)
+.env
+.env.*
+!.env.example
+
+# Runtime logs & local sessions
+*.log
+logs/
+.sessions/
+.mini_agent/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
